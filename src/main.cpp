@@ -55,8 +55,24 @@ int main(int argc, char **argv) {
   int client_fd=accept(server_fd, (struct sockaddr *) &client_addr, (socklen_t *) &client_addr_len);
   std::cout << "Client connected\n";
 
-  const char *response = "+PONG\r\n";
-  send(client_fd, response, strlen(response), 0);
+   while (true) {
+    char buffer[1024];
+    int read_bytes = read(client_fd, buffer, sizeof(buffer) - 1);
+    if (read_bytes < 0) {
+      std::cerr << "Failed to read from client\n";
+      return 1;
+    }
+    if (read_bytes == 0) {
+      std::cout << "Client disconnected\n";
+      break;
+    }
+    //for any input respond the PONG
+    buffer[read_bytes] = '\0';
+    std::cout << "Received: " << buffer << "\n";
+
+    const char *response = "+PONG\r\n";
+    send(client_fd, response, strlen(response), 0);
+  }
 
 
   close(client_fd);

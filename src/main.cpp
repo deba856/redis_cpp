@@ -7,69 +7,71 @@
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <netdb.h>
-#include <thread>
-#include <vector>
-#include <sstream>
-#include "redis_utils.hpp"
+#include <poll.h>
+#include <bits/stdc++.h>
 
+using namespace std;
 
-// void func(int client_fd) {
+vector<string> resp_parser(char *arr)
+{
+  vector<string> res;
+  int pos = 0;
 
-//   while (1) {
-//     char buf[1024];
-//     ssize_t n = read(client_fd, buf, sizeof(buf));
+  if (arr[pos] == '*')
+  {
+    pos++;
 
-//     // std::cout<<buf<<"\n";
-//     for (int i = 0; i < n - 4; i++) {
-//       if (buf[i] == 'P' && buf[i + 1] == 'I' && buf[i + 2] == 'N' &&
-//           buf[i + 3] == 'G') {
-
-//         std::cout << "+PONG\r\n";
-//         write(client_fd, "+PONG\r\n", 7);
-//       }
-//     }
-//   }
-// }
-
-void func(int client_fd) {
-    std::string buffer;
-
-    while (true) {
-        char temp[1024];
-        int num_bytes = recv(client_fd, temp, sizeof(temp), 0);
-
-        if (num_bytes <= 0) {
-            std::cout << "Client disconnected." << std::endl;
-            close(client_fd);
-            break;
-        }
-
-        buffer.append(temp, num_bytes);
-
-        while (!buffer.empty()) {
-            RespValue cmd;
-            bool success = parseRespFromString(buffer, cmd);
-            if (!success) break; // wait for more data
-
-            // Handle commands
-            std::string response;
-            if (cmd.type == RespType::Array && !cmd.array.empty()) {
-                std::string command = cmd.array[0].str;
-
-                if (command == "PING") {
-                    response = "+PONG\r\n";
-                } else if (command == "ECHO" && cmd.array.size() >= 2) {//ECHO command
-                    response = "$" + std::to_string(cmd.array[1].str.size()) + "\r\n" + cmd.array[1].str + "\r\n";
-                } else {
-                    response = "-ERR unknown command\r\n";
-                }
-
-                send(client_fd, response.c_str(), response.size(), 0);
-            }
-        }
+    string numStr = "";
+    while (arr[pos] != '\r')
+    {
+      numStr += arr[pos];
+      pos++;
     }
+    int num = stoi(numStr);
+
+    pos += 2; // Skip "/r/n"
+
+    for (int i = 0; i < num; i++)
+    { // For each element
+      if (arr[pos] == '$')
+      { // Bulk String
+        pos++;
+        string lenStr = "";
+        while (arr[pos] != '\r')
+        {
+          lenStr += arr[pos];
+          pos++;
+        }
+        int len = stoi(lenStr);
+        pos += 2; // Skip "\r\n"
+        string s = "";
+        for (int j = 0; j < len; j++)
+        {
+          s += arr[pos];
+          pos++;
+        }
+        res.push_back(s);
+        pos += 2; // Skip "\r\n"
+      }
+    }
+  }
+  return res;
 }
 
+string handle_command(vector<string> parsed)
+{
+  string cmd = parsed[0];
+  transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
+  if (cmd == "PING")
+  {
+    return "+PONG\r\n";
+  }
+  if (cmd == "ECHO")
+  {
+    return "$" + to_string(parsed[1].length()) + "\r\n" + parsed[1] + "\r\n";
+  }
+  return "";
+}
 
 int main(int argc, char **argv)
 {
@@ -111,55 +113,56 @@ int main(int argc, char **argv)
     return 1;
   }
 
-  // struct sockaddr_in client_addr;
-  // int client_addr_len = sizeof(client_addr);
-  // std::cout << "Waiting for a client to connect...\n";
+  struct sockaddr_in client_addr;
+  int client_addr_len = sizeof(client_addr);
+  std::cout << "Waiting for a client to connect...\n";
+  std::cout << "Logs from your program will appear here!\n";
 
-  // // You can use print statements as follows for debugging, they'll be visible when running tests.
-  // std::cout << "Logs from your program will appear here!\n";
+  vector<pollfd> poll_fds;
+  poll_fds.push_back({server_fd, POLLIN, 0});
 
-  // // Uncomment the code below to pass the first stage
-  // //
-  // int client_fd=accept(server_fd, (struct sockaddr *) &client_addr, (socklen_t *) &client_addr_len);
-  // std::cout << "Client connected\n";
-
-  // //multiple commands using the same client
-
-  //  while (true) {
-  //   char buffer[1024];
-  //   int read_bytes = read(client_fd, buffer, sizeof(buffer) - 1);
-  //   if (read_bytes < 0) {
-  //     std::cerr << "Failed to read from client\n";
-  //     return 1;
-  //   }
-  //   if (read_bytes == 0) {
-  //     std::cout << "Client disconnected\n";
-  //     break;
-  //   }
-  //   //for any input respond the PONG
-  //   buffer[read_bytes] = '\0';
-  //   std::cout << "Received: " << buffer << "\n";
-
-  //   const char *response = "+PONG\r\n";
-  //   send(client_fd, response, strlen(response), 0);
-  // }
-
-  // now we want multiple client send the command
-  std::vector<std::thread> v;
-  while (1) {
-    struct sockaddr_in client_addr;
-    int client_addr_len = sizeof(client_addr);
-    std::cout << "Waiting for a client to connect...\n";
-    int client_fd = accept(server_fd, (struct sockaddr *)&client_addr,
-                           (socklen_t *)&client_addr_len);
-    std::cout << "Client connected\n";
-
-    std::thread(func, client_fd).detach();
-    // v.push_back(t1);
+  while (1)
+  {
+    int ret = poll(poll_fds.data(), poll_fds.size(), -1);
+    if (ret == -1)
+    {
+      cerr << "poll failed\n";
+    }
+    for (int i = 0; i < poll_fds.size(); i++)
+    {
+      if (poll_fds[i].revents & POLLIN)
+      {
+        if (poll_fds[i].fd == server_fd)
+        {
+          int client_fd = accept(server_fd, (struct sockaddr *)&client_addr, (socklen_t *)&client_addr_len);
+          if (client_fd < 0)
+          {
+            cerr << "accept failed\n";
+            return 1;
+          }
+          poll_fds.push_back({client_fd, POLLIN, 0});
+        }
+        else
+        {
+          char buffer[1024] = {0};
+          int bytes_read = recv(poll_fds[i].fd, buffer, 1024, 0);
+          if (bytes_read <= 0)
+          {
+            close(poll_fds[i].fd);
+            poll_fds.erase(poll_fds.begin() + i);
+            i--;
+          }
+          else
+          {
+            vector<string> parsed = resp_parser(buffer);
+            string response = handle_command(parsed);
+            send(poll_fds[i].fd, response.c_str(), response.length(), 0);
+          }
+        }
+      }
+    }
   }
-  // close(client_fd);
   close(server_fd);
-
 
   return 0;
 }

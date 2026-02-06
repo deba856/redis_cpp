@@ -9,24 +9,67 @@
 #include <netdb.h>
 #include <thread>
 #include <vector>
+#include <sstream>
+#include "redis_utils.hpp"
+
+
+// void func(int client_fd) {
+
+//   while (1) {
+//     char buf[1024];
+//     ssize_t n = read(client_fd, buf, sizeof(buf));
+
+//     // std::cout<<buf<<"\n";
+//     for (int i = 0; i < n - 4; i++) {
+//       if (buf[i] == 'P' && buf[i + 1] == 'I' && buf[i + 2] == 'N' &&
+//           buf[i + 3] == 'G') {
+
+//         std::cout << "+PONG\r\n";
+//         write(client_fd, "+PONG\r\n", 7);
+//       }
+//     }
+//   }
+// }
 
 void func(int client_fd) {
+    std::string buffer;
 
-  while (1) {
-    char buf[1024];
-    ssize_t n = read(client_fd, buf, sizeof(buf));
+    while (true) {
+        char temp[1024];
+        int num_bytes = recv(client_fd, temp, sizeof(temp), 0);
 
-    // std::cout<<buf<<"\n";
-    for (int i = 0; i < n - 4; i++) {
-      if (buf[i] == 'P' && buf[i + 1] == 'I' && buf[i + 2] == 'N' &&
-          buf[i + 3] == 'G') {
+        if (num_bytes <= 0) {
+            std::cout << "Client disconnected." << std::endl;
+            close(client_fd);
+            break;
+        }
 
-        std::cout << "+PONG\r\n";
-        write(client_fd, "+PONG\r\n", 7);
-      }
+        buffer.append(temp, num_bytes);
+
+        while (!buffer.empty()) {
+            RespValue cmd;
+            bool success = parseRespFromString(buffer, cmd);
+            if (!success) break; // wait for more data
+
+            // Handle commands
+            std::string response;
+            if (cmd.type == RespType::Array && !cmd.array.empty()) {
+                std::string command = cmd.array[0].str;
+
+                if (command == "PING") {
+                    response = "+PONG\r\n";
+                } else if (command == "ECHO" && cmd.array.size() >= 2) {//ECHO command
+                    response = "$" + std::to_string(cmd.array[1].str.size()) + "\r\n" + cmd.array[1].str + "\r\n";
+                } else {
+                    response = "-ERR unknown command\r\n";
+                }
+
+                send(client_fd, response.c_str(), response.size(), 0);
+            }
+        }
     }
-  }
 }
+
 
 int main(int argc, char **argv)
 {
@@ -117,6 +160,6 @@ int main(int argc, char **argv)
   // close(client_fd);
   close(server_fd);
 
-  
+
   return 0;
 }

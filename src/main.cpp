@@ -12,6 +12,8 @@
 
 using namespace std;
 
+unordered_map<string, string> gStorage;
+
 vector<string> resp_parser(char *arr)
 {
   vector<string> res;
@@ -58,19 +60,59 @@ vector<string> resp_parser(char *arr)
   return res;
 }
 
-string handle_command(vector<string> parsed)
+string handle_command(const vector<string> &parsed)
 {
+  if (parsed.empty())
+  {
+    return "-ERR empty command\r\n";
+  }
+
   string cmd = parsed[0];
   transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
+
+  // ---------------- PING ----------------
   if (cmd == "PING")
   {
     return "+PONG\r\n";
   }
+
+  // ---------------- ECHO ----------------
   if (cmd == "ECHO")
   {
-    return "$" + to_string(parsed[1].length()) + "\r\n" + parsed[1] + "\r\n";
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    return "$" + to_string(parsed[1].size()) + "\r\n" +
+           parsed[1] + "\r\n";
   }
-  return "";
+
+  // ---------------- SET ----------------
+  if (cmd == "SET")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    gStorage[parsed[1]] = parsed[2];
+    return "+OK\r\n";
+  }
+
+  // ---------------- GET ----------------
+  if (cmd == "GET")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    auto it = gStorage.find(parsed[1]);
+    if (it == gStorage.end())
+    {
+      return "$-1\r\n"; // Redis nil
+    }
+
+    return "$" + to_string(it->second.size()) + "\r\n" +
+           it->second + "\r\n";
+  }
+
+  return "-ERR unknown command\r\n";
 }
 
 int main(int argc, char **argv)

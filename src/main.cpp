@@ -181,7 +181,7 @@ string handle_command(const vector<string> &parsed)
            val + "\r\n";
   }
 
-// -------- RPUSH --------
+  // -------- RPUSH --------
   if (cmd == "RPUSH")
   {
     if (parsed.size() < 3)
@@ -211,6 +211,53 @@ string handle_command(const vector<string> &parsed)
     }
 
     return ":" + to_string(entry.listValue.size()) + "\r\n";
+  }
+
+  // -------- LRANGE --------
+  if (cmd == "LRANGE")
+  {
+    if (parsed.size() < 4)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    // If key doesn't exist → empty array
+    if (gStorage.find(key) == gStorage.end())
+      return "*0\r\n";
+
+    Entry &entry = gStorage[key];
+
+    // Type safety
+    if (entry.type != ValueType::LIST)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    int start = stoi(parsed[2]);
+    int stop = stoi(parsed[3]);
+
+    int n = entry.listValue.size();
+
+    // If start >= size → empty
+    if (start >= n)
+      return "*0\r\n";
+
+    // Clamp stop
+    if (stop >= n)
+      stop = n - 1;
+
+    // If start > stop → empty
+    if (start > stop)
+      return "*0\r\n";
+
+    // Build RESP array
+    string response = "*" + to_string(stop - start + 1) + "\r\n";
+
+    for (int i = start; i <= stop; i++)
+    {
+      string &val = entry.listValue[i];
+      response += "$" + to_string(val.size()) + "\r\n" + val + "\r\n";
+    }
+
+    return response;
   }
 }
 

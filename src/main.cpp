@@ -271,6 +271,38 @@ string handle_command(const vector<string> &parsed)
 
     return response;
   }
+
+  // -------- LPUSH --------
+  if (cmd == "LPUSH")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    bool keyExists = gStorage.find(key) != gStorage.end();
+
+    Entry &entry = gStorage[key];
+
+    // If key did not exist → initialize list
+    if (!keyExists)
+    {
+      entry.type = ValueType::LIST;
+    }
+
+    // Type safety
+    if (entry.type != ValueType::LIST)
+    {
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    }
+
+    for (int i = 2; i < parsed.size(); i++)
+    {
+      entry.listValue.push_front(parsed[i]);
+    }
+
+    return ":" + to_string(entry.listValue.size()) + "\r\n";
+  }
 }
 
 // ================= MAIN SERVER =================

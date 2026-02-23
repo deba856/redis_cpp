@@ -14,6 +14,7 @@
 #include <chrono>
 #include <deque>
 #include <unordered_set>
+#include <cmath>
 
 using namespace std;
 
@@ -34,6 +35,17 @@ struct Entry
 
 unordered_map<string, Entry> gStorage;
 
+// BLPOP is blocking.
+
+// But your server must NOT block the entire process.
+
+// so what do you do?
+
+// mark client as blocked
+// skip reading from that fd
+// keep poll running for other clients
+
+// This is cooperative blocking.
 // done for BLOP command need to keep tracjk of the blocked clients
 struct BlockedClient
 {
@@ -449,7 +461,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
       return "-ERR wrong number of arguments\r\n";
 
     string key = parsed[1];
-    int timeout = stoi(parsed[2]);
+    double timeout = stod(parsed[2]);
 
     auto it = gStorage.find(key);
 
@@ -473,7 +485,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     long long expire = -1;
     if (timeout > 0)
-      expire = current_time_ms() + timeout * 1000;
+      expire = current_time_ms() + (long long)ceil(timeout * 1000);
 
     blpopWaiters[key].push_back({client_fd, expire});
     mark_client_as_blocked(client_fd);
@@ -521,20 +533,24 @@ int main()
   {
     long long now = current_time_ms();
 
-    for (auto &[key, q] : blpopWaiters)
+    for (auto &pair : blpopWaiters)
     {
-      while (!q.empty())
+      auto &q = pair.second;
+
+      for (int i = 0; i < q.size();)
       {
-        BlockedClient bc = q.front();
+        BlockedClient bc = q[i];
 
-        if (bc.expireTime == -1 || bc.expireTime > now)
-          break;
+        if (bc.expireTime != -1 && now >= bc.expireTime)
+        {
+          string resp = "*-1\r\n";
+          send(bc.fd, resp.c_str(), resp.size(), 0);
+          unblock_client(bc.fd);
 
-        q.pop_front();
-
-        string resp = "*-1\r\n";
-        send(bc.fd, resp.c_str(), resp.size(), 0);
-        unblock_client(bc.fd);
+          q.erase(q.begin() + i);
+        }
+        else
+          i++;
       }
     }
 
@@ -573,6 +589,7 @@ int main()
 
         if (bytes_read <= 0)
         {
+          blockedFDs.erase(poll_fds[i].fd);
           close(poll_fds[i].fd);
           poll_fds.erase(poll_fds.begin() + i);
           i--;

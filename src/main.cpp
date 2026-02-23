@@ -12,219 +12,290 @@
 #include <vector>
 #include <algorithm>
 #include <chrono>
+#include <deque>
 
 using namespace std;
 
 // ================= STORAGE =================
+enum class ValueType
+{
+  STRING,
+  LIST
+};
 
-struct Entry {
-    string value;
-    long long expiry = -1; // epoch milliseconds
+struct Entry
+{
+  ValueType type = ValueType::STRING;
+  string strValue;
+  deque<string> listValue; // for lpush,rpush,lpop,rpop
+  long long expiry = -1;   // epoch milliseconds
 };
 
 unordered_map<string, Entry> gStorage;
 
-long long current_time_ms() {
-    return chrono::duration_cast<chrono::milliseconds>(
-               chrono::system_clock::now().time_since_epoch())
-        .count();
+long long current_time_ms()
+{
+  return chrono::duration_cast<chrono::milliseconds>(
+             chrono::system_clock::now().time_since_epoch())
+      .count();
 }
 
 // ================= RESP PARSER =================
 
 vector<string> resp_parser(char *arr)
 {
-    vector<string> res;
-    int pos = 0;
+  vector<string> res;
+  int pos = 0;
 
-    if (arr[pos] != '*')
-        return res;
+  if (arr[pos] != '*')
+    return res;
 
+  pos++;
+
+  string numStr;
+  while (arr[pos] != '\r')
+  {
+    numStr += arr[pos++];
+  }
+
+  int num = stoi(numStr);
+  pos += 2; // skip \r\n
+
+  for (int i = 0; i < num; i++)
+  {
+    if (arr[pos] != '$')
+      return {};
     pos++;
 
-    string numStr;
-    while (arr[pos] != '\r') {
-        numStr += arr[pos++];
+    string lenStr;
+    while (arr[pos] != '\r')
+    {
+      lenStr += arr[pos++];
     }
 
-    int num = stoi(numStr);
+    int len = stoi(lenStr);
     pos += 2; // skip \r\n
 
-    for (int i = 0; i < num; i++) {
-        if (arr[pos] != '$') return {};
-        pos++;
+    string s(arr + pos, len);
+    pos += len;
+    pos += 2; // skip \r\n
 
-        string lenStr;
-        while (arr[pos] != '\r') {
-            lenStr += arr[pos++];
-        }
+    res.push_back(s);
+  }
 
-        int len = stoi(lenStr);
-        pos += 2; // skip \r\n
-
-        string s(arr + pos, len);
-        pos += len;
-        pos += 2; // skip \r\n
-
-        res.push_back(s);
-    }
-
-    return res;
+  return res;
 }
 
 // ================= COMMAND HANDLER =================
 
 string handle_command(const vector<string> &parsed)
 {
-    if (parsed.empty())
-        return "-ERR empty command\r\n";
+  if (parsed.empty())
+    return "-ERR empty command\r\n";
 
-    string cmd = parsed[0];
-    transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
+  string cmd = parsed[0];
+  transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
 
-    // -------- PING --------
-    if (cmd == "PING")
-        return "+PONG\r\n";
+  // -------- PING --------
+  if (cmd == "PING")
+    return "+PONG\r\n";
 
-    // -------- ECHO --------
-    if (cmd == "ECHO") {
-        if (parsed.size() < 2)
-            return "-ERR wrong number of arguments\r\n";
+  // -------- ECHO --------
+  if (cmd == "ECHO")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
 
-        return "$" + to_string(parsed[1].size()) + "\r\n" +
-               parsed[1] + "\r\n";
+    return "$" + to_string(parsed[1].size()) + "\r\n" +
+           parsed[1] + "\r\n";
+  }
+
+  // -------- SET --------
+  // set key value
+  // parsed=["set" "key" "value"]
+  // O(1)
+  if (cmd == "SET")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    string value = parsed[2];
+
+    long long expiry = -1;
+
+    // Optional EX / PX
+    if (parsed.size() >= 5)
+    {
+      string option = parsed[3];
+      transform(option.begin(), option.end(), option.begin(), ::toupper);
+
+      long long ttl = stoll(parsed[4]);
+
+      if (option == "EX")
+      {
+        expiry = current_time_ms() + ttl * 1000;
+      }
+      else if (option == "PX")
+      {
+        expiry = current_time_ms() + ttl;
+      }
     }
 
-    // -------- SET --------
-    if (cmd == "SET") {
-        if (parsed.size() < 3)
-            return "-ERR wrong number of arguments\r\n";
+    Entry e;
+    e.type = ValueType::STRING;
+    e.strValue = value;
+    e.expiry = expiry;
+    gStorage[key] = e;
 
-        string key = parsed[1];
-        string value = parsed[2];
+    return "+OK\r\n";
+  }
 
-        long long expiry = -1;
+  // -------- GET --------
+  if (cmd == "GET")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
 
-        // Optional EX / PX
-        if (parsed.size() >= 5) {
-            string option = parsed[3];
-            transform(option.begin(), option.end(), option.begin(), ::toupper);
+    string key = parsed[1];
+    auto it = gStorage.find(key);
 
-            long long ttl = stoll(parsed[4]);
+    if (it == gStorage.end())
+      return "$-1\r\n";
 
-            if (option == "EX") {
-                expiry = current_time_ms() + ttl * 1000;
-            } else if (option == "PX") {
-                expiry = current_time_ms() + ttl;
-            }
-        }
-
-        gStorage[key] = {value, expiry};
-        return "+OK\r\n";
+    // Lazy expiry
+    if (it->second.expiry != -1 &&
+        current_time_ms() > it->second.expiry)
+    {
+      gStorage.erase(it);
+      return "$-1\r\n";
     }
 
-    // -------- GET --------
-    if (cmd == "GET") {
-        if (parsed.size() < 2)
-            return "-ERR wrong number of arguments\r\n";
+    // Type safety
+    if (it->second.type != ValueType::STRING)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 
-        string key = parsed[1];
-        auto it = gStorage.find(key);
+    string &val = it->second.strValue;
 
-        if (it == gStorage.end())
-            return "$-1\r\n";
+    return "$" + to_string(val.size()) + "\r\n" +
+           val + "\r\n";
+  }
 
-        // Expiry check (lazy deletion)
-        if (it->second.expiry != -1 &&
-            current_time_ms() > it->second.expiry) {
+// -------- RPUSH --------
+  if (cmd == "RPUSH")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
 
-            gStorage.erase(it);
-            return "$-1\r\n";
-        }
+    string key = parsed[1];
 
-        string &val = it->second.value;
-        return "$" + to_string(val.size()) + "\r\n" +
-               val + "\r\n";
+    bool keyExists = gStorage.find(key) != gStorage.end();
+
+    Entry &entry = gStorage[key];
+
+    // If key did not exist → initialize list
+    if (!keyExists)
+    {
+      entry.type = ValueType::LIST;
     }
 
-    return "-ERR unknown command\r\n";
+    // Type safety
+    if (entry.type != ValueType::LIST)
+    {
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    }
+
+    for (int i = 2; i < parsed.size(); i++)
+    {
+      entry.listValue.push_back(parsed[i]);
+    }
+
+    return ":" + to_string(entry.listValue.size()) + "\r\n";
+  }
 }
 
 // ================= MAIN SERVER =================
 
 int main()
 {
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (server_fd < 0) {
-        cerr << "Failed to create server socket\n";
-        return 1;
-    }
+  int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (server_fd < 0)
+  {
+    cerr << "Failed to create server socket\n";
+    return 1;
+  }
 
-    int reuse = 1;
-    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+  int reuse = 1;
+  setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 
-    sockaddr_in server_addr{};
-    server_addr.sin_family = AF_INET;
-    server_addr.sin_addr.s_addr = INADDR_ANY;
-    server_addr.sin_port = htons(6379);
+  sockaddr_in server_addr{};
+  server_addr.sin_family = AF_INET;
+  server_addr.sin_addr.s_addr = INADDR_ANY;
+  server_addr.sin_port = htons(6379);
 
-    if (bind(server_fd, (sockaddr *)&server_addr, sizeof(server_addr)) != 0) {
-        cerr << "Bind failed\n";
-        return 1;
-    }
+  if (bind(server_fd, (sockaddr *)&server_addr, sizeof(server_addr)) != 0)
+  {
+    cerr << "Bind failed\n";
+    return 1;
+  }
 
-    if (listen(server_fd, 5) != 0) {
-        cerr << "Listen failed\n";
-        return 1;
-    }
+  if (listen(server_fd, 5) != 0)
+  {
+    cerr << "Listen failed\n";
+    return 1;
+  }
 
-    vector<pollfd> poll_fds;
-    poll_fds.push_back({server_fd, POLLIN, 0});
+  // instead fo single thread-per-client
+  vector<pollfd> poll_fds;
+  poll_fds.push_back({server_fd, POLLIN, 0});
 
-    while (true)
+  while (true)
+  {
+    int ret = poll(poll_fds.data(), poll_fds.size(), -1);
+    if (ret <= 0)
+      continue;
+
+    for (int i = 0; i < poll_fds.size(); i++)
     {
-        int ret = poll(poll_fds.data(), poll_fds.size(), -1);
-        if (ret <= 0)
-            continue;
+      if (!(poll_fds[i].revents & POLLIN))
+        continue;
 
-        for (int i = 0; i < poll_fds.size(); i++)
+      if (poll_fds[i].fd == server_fd)
+      {
+        sockaddr_in client_addr{};
+        socklen_t client_len = sizeof(client_addr);
+
+        // multiple client
+        // concurrent clients handeled
+        // single threaded event loop same as redis
+        int client_fd = accept(server_fd,
+                               (sockaddr *)&client_addr,
+                               &client_len);
+        // O(n)
+        if (client_fd >= 0)
+          poll_fds.push_back({client_fd, POLLIN, 0});
+      }
+      else
+      {
+        char buffer[1024] = {0};
+        int bytes_read = recv(poll_fds[i].fd, buffer, sizeof(buffer), 0);
+
+        if (bytes_read <= 0)
         {
-            if (!(poll_fds[i].revents & POLLIN))
-                continue;
-
-            if (poll_fds[i].fd == server_fd)
-            {
-                sockaddr_in client_addr{};
-                socklen_t client_len = sizeof(client_addr);
-
-                int client_fd = accept(server_fd,
-                                       (sockaddr *)&client_addr,
-                                       &client_len);
-
-                if (client_fd >= 0)
-                    poll_fds.push_back({client_fd, POLLIN, 0});
-            }
-            else
-            {
-                char buffer[1024] = {0};
-                int bytes_read = recv(poll_fds[i].fd, buffer, sizeof(buffer), 0);
-
-                if (bytes_read <= 0)
-                {
-                    close(poll_fds[i].fd);
-                    poll_fds.erase(poll_fds.begin() + i);
-                    i--;
-                }
-                else
-                {
-                    vector<string> parsed = resp_parser(buffer);
-                    string response = handle_command(parsed);
-                    send(poll_fds[i].fd, response.c_str(), response.size(), 0);
-                }
-            }
+          close(poll_fds[i].fd);
+          poll_fds.erase(poll_fds.begin() + i);
+          i--;
         }
+        else
+        {
+          vector<string> parsed = resp_parser(buffer);
+          string response = handle_command(parsed);
+          send(poll_fds[i].fd, response.c_str(), response.size(), 0);
+        }
+      }
     }
+  }
 
-    close(server_fd);
-    return 0;
+  close(server_fd);
+  return 0;
 }

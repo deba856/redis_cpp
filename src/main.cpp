@@ -236,6 +236,18 @@ string handle_command(const vector<string> &parsed)
 
     int n = entry.listValue.size();
 
+    // for negative index
+    if (start < 0)
+      start = n + start;
+    if (stop < 0)
+      stop = n + stop;
+
+    // Clamp to bounds
+    if (start < 0)
+      start = 0;
+    if (stop < 0)
+      stop = 0;
+
     // If start >= size → empty
     if (start >= n)
       return "*0\r\n";

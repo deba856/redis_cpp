@@ -328,35 +328,65 @@ string handle_command(const vector<string> &parsed)
   }
 
   // -------- LPOP --------
+ 
   if (cmd == "LPOP")
-  {
+{
     if (parsed.size() < 2)
-      return "-ERR wrong number of arguments\r\n";
+        return "-ERR wrong number of arguments\r\n";
 
     string key = parsed[1];
 
     auto it = gStorage.find(key);
 
-    // Key doesn't exist → NIL
+    // -------- Missing key --------
     if (it == gStorage.end())
-      return "$-1\r\n";
+    {
+        if (parsed.size() == 2)
+            return "$-1\r\n";   // single pop → NIL
+        else
+            return "*0\r\n";    // multi pop → empty array
+    }
 
     Entry &entry = it->second;
 
-    // Type safety
     if (entry.type != ValueType::LIST)
-      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+        return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 
-    // Empty list → NIL
-    if (entry.listValue.empty())
-      return "$-1\r\n";
+    // -------- Single element LPOP --------
+    if (parsed.size() == 2)
+    {
+        if (entry.listValue.empty())
+            return "$-1\r\n";
 
-    string val = entry.listValue.front();
-    entry.listValue.pop_front();
+        string val = entry.listValue.front();
+        entry.listValue.pop_front();
 
-    return "$" + to_string(val.size()) + "\r\n" +
-           val + "\r\n";
-  }
+        return "$" + to_string(val.size()) + "\r\n" +
+               val + "\r\n";
+    }
+
+    // -------- Multi element LPOP --------
+    int count = stoi(parsed[2]);
+
+    if (count <= 0 || entry.listValue.empty())
+        return "*0\r\n";
+
+    int k = min(count, (int)entry.listValue.size());
+
+    string response = "*" + to_string(k) + "\r\n";
+
+    for (int i = 0; i < k; i++)
+    {
+        string val = entry.listValue.front();
+        entry.listValue.pop_front();
+
+        response += "$" + to_string(val.size()) + "\r\n" +
+                    val + "\r\n";
+    }
+
+    return response;
+}
+
 }
 
 // ================= MAIN SERVER =================

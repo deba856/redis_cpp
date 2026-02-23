@@ -303,6 +303,29 @@ string handle_command(const vector<string> &parsed)
 
     return ":" + to_string(entry.listValue.size()) + "\r\n";
   }
+
+  // -------- LLEN --------
+  if (cmd == "LLEN")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    auto it = gStorage.find(key);
+
+    // Key doesn't exist → length 0
+    if (it == gStorage.end())
+      return ":0\r\n";
+
+    Entry &entry = it->second;
+
+    // Type safety
+    if (entry.type != ValueType::LIST)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    return ":" + to_string(entry.listValue.size()) + "\r\n";
+  }
 }
 
 // ================= MAIN SERVER =================

@@ -1,0 +1,611 @@
+#include <iostream>
+#include <cstdlib>
+#include <string>
+#include <cstring>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <poll.h>
+#include <unordered_map>
+#include <vector>
+#include <algorithm>
+#include <chrono>
+#include <deque>
+#include <unordered_set>
+#include <cmath>
+
+using namespace std;
+
+// ================= STORAGE =================
+enum class ValueType
+{
+  STRING,
+  LIST
+};
+
+struct Entry
+{
+  ValueType type = ValueType::STRING;
+  string strValue;
+  deque<string> listValue; // for lpush,rpush,lpop,rpop
+  long long expiry = -1;   // epoch milliseconds
+};
+
+unordered_map<string, Entry> gStorage;
+
+// BLPOP is blocking.
+
+// But your server must NOT block the entire process.
+
+// so what do you do?
+
+// mark client as blocked
+// skip reading from that fd
+// keep poll running for other clients
+
+// This is cooperative blocking.
+// done for BLOP command need to keep tracjk of the blocked clients
+struct BlockedClient
+{
+  int fd;
+  long long expireTime; // -1 if infinite
+};
+
+unordered_map<string, deque<BlockedClient>> blpopWaiters;
+
+// track blocked clients
+unordered_set<int> blockedFDs;
+
+long long current_time_ms()
+{
+  return chrono::duration_cast<chrono::milliseconds>(
+             chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+void mark_client_as_blocked(int fd)
+{
+  blockedFDs.insert(fd);
+}
+
+void unblock_client(int fd)
+{
+  blockedFDs.erase(fd);
+}
+
+// ================= RESP PARSER =================
+
+vector<string> resp_parser(char *arr)
+{
+  vector<string> res;
+  int pos = 0;
+
+  if (arr[pos] != '*')
+    return res;
+
+  pos++;
+
+  string numStr;
+  while (arr[pos] != '\r')
+  {
+    numStr += arr[pos++];
+  }
+
+  int num = stoi(numStr);
+  pos += 2; // skip \r\n
+
+  for (int i = 0; i < num; i++)
+  {
+    if (arr[pos] != '$')
+      return {};
+    pos++;
+
+    string lenStr;
+    while (arr[pos] != '\r')
+    {
+      lenStr += arr[pos++];
+    }
+
+    int len = stoi(lenStr);
+    pos += 2; // skip \r\n
+
+    string s(arr + pos, len);
+    pos += len;
+    pos += 2; // skip \r\n
+
+    res.push_back(s);
+  }
+
+  return res;
+}
+
+// ================= COMMAND HANDLER =================
+
+string handle_command(const vector<string> &parsed, int client_fd)
+{
+  if (parsed.empty())
+    return "-ERR empty command\r\n";
+
+  string cmd = parsed[0];
+  transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
+
+  // -------- PING --------
+  if (cmd == "PING")
+    return "+PONG\r\n";
+
+  // -------- ECHO --------
+  if (cmd == "ECHO")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    return "$" + to_string(parsed[1].size()) + "\r\n" +
+           parsed[1] + "\r\n";
+  }
+
+  // -------- SET --------
+  // set key value
+  // parsed=["set" "key" "value"]
+  // O(1)
+  if (cmd == "SET")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    string value = parsed[2];
+
+    long long expiry = -1;
+
+    // Optional EX / PX
+    if (parsed.size() >= 5)
+    {
+      string option = parsed[3];
+      transform(option.begin(), option.end(), option.begin(), ::toupper);
+
+      long long ttl = stoll(parsed[4]);
+
+      if (option == "EX")
+      {
+        expiry = current_time_ms() + ttl * 1000;
+      }
+      else if (option == "PX")
+      {
+        expiry = current_time_ms() + ttl;
+      }
+    }
+
+    Entry e;
+    e.type = ValueType::STRING;
+    e.strValue = value;
+    e.expiry = expiry;
+    gStorage[key] = e;
+
+    return "+OK\r\n";
+  }
+
+  // -------- GET --------
+  if (cmd == "GET")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    auto it = gStorage.find(key);
+
+    if (it == gStorage.end())
+      return "$-1\r\n";
+
+    // Lazy expiry
+    if (it->second.expiry != -1 &&
+        current_time_ms() > it->second.expiry)
+    {
+      gStorage.erase(it);
+      return "$-1\r\n";
+    }
+
+    // Type safety
+    if (it->second.type != ValueType::STRING)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    string &val = it->second.strValue;
+
+    return "$" + to_string(val.size()) + "\r\n" +
+           val + "\r\n";
+  }
+
+  // -------- RPUSH --------
+  if (cmd == "RPUSH")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    bool keyExists = gStorage.find(key) != gStorage.end();
+
+    Entry &entry = gStorage[key];
+
+    // If key did not exist → initialize list
+    if (!keyExists)
+    {
+      entry.type = ValueType::LIST;
+    }
+
+    // Type safety
+    if (entry.type != ValueType::LIST)
+    {
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    }
+
+    for (int i = 2; i < parsed.size(); i++)
+      entry.listValue.push_back(parsed[i]);
+
+    int newSize = entry.listValue.size(); // compute BEFORE wake
+
+    auto &queue = blpopWaiters[key];
+
+    while (!queue.empty() && !entry.listValue.empty())
+    {
+      BlockedClient bc = queue.front();
+      queue.pop_front();
+
+      string val = entry.listValue.front();
+      entry.listValue.pop_front();
+
+      string resp = "*2\r\n";
+      resp += "$" + to_string(key.size()) + "\r\n" + key + "\r\n";
+      resp += "$" + to_string(val.size()) + "\r\n" + val + "\r\n";
+
+      send(bc.fd, resp.c_str(), resp.size(), 0);
+      unblock_client(bc.fd);
+    }
+
+    return ":" + to_string(newSize) + "\r\n";
+  }
+
+  // -------- LRANGE --------
+  if (cmd == "LRANGE")
+  {
+    if (parsed.size() < 4)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    // If key doesn't exist → empty array
+    if (gStorage.find(key) == gStorage.end())
+      return "*0\r\n";
+
+    Entry &entry = gStorage[key];
+
+    // Type safety
+    if (entry.type != ValueType::LIST)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    int start = stoi(parsed[2]);
+    int stop = stoi(parsed[3]);
+
+    int n = entry.listValue.size();
+
+    // for negative index
+    if (start < 0)
+      start = n + start;
+    if (stop < 0)
+      stop = n + stop;
+
+    // Clamp to bounds
+    if (start < 0)
+      start = 0;
+    if (stop < 0)
+      stop = 0;
+
+    // If start >= size → empty
+    if (start >= n)
+      return "*0\r\n";
+
+    // Clamp stop
+    if (stop >= n)
+      stop = n - 1;
+
+    // If start > stop → empty
+    if (start > stop)
+      return "*0\r\n";
+
+    // Build RESP array
+    string response = "*" + to_string(stop - start + 1) + "\r\n";
+
+    for (int i = start; i <= stop; i++)
+    {
+      string &val = entry.listValue[i];
+      response += "$" + to_string(val.size()) + "\r\n" + val + "\r\n";
+    }
+
+    return response;
+  }
+
+  // -------- LPUSH --------
+  if (cmd == "LPUSH")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    bool keyExists = gStorage.find(key) != gStorage.end();
+
+    Entry &entry = gStorage[key];
+
+    // If key did not exist → initialize list
+    if (!keyExists)
+    {
+      entry.type = ValueType::LIST;
+    }
+
+    // Type safety
+    if (entry.type != ValueType::LIST)
+    {
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    }
+
+    for (int i = 2; i < parsed.size(); i++)
+      entry.listValue.push_front(parsed[i]);
+
+    auto &queue = blpopWaiters[key];
+
+    while (!queue.empty() && !entry.listValue.empty())
+    {
+      BlockedClient bc = queue.front();
+      queue.pop_front();
+
+      string val = entry.listValue.front();
+      entry.listValue.pop_front();
+
+      string resp = "*2\r\n";
+      resp += "$" + to_string(key.size()) + "\r\n" + key + "\r\n";
+      resp += "$" + to_string(val.size()) + "\r\n" + val + "\r\n";
+
+      send(bc.fd, resp.c_str(), resp.size(), 0);
+      unblock_client(bc.fd);
+    }
+    return ":" + to_string(entry.listValue.size()) + "\r\n";
+  }
+
+  // -------- LLEN --------
+  if (cmd == "LLEN")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    auto it = gStorage.find(key);
+
+    // Key doesn't exist → length 0
+    if (it == gStorage.end())
+      return ":0\r\n";
+
+    Entry &entry = it->second;
+
+    // Type safety
+    if (entry.type != ValueType::LIST)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    return ":" + to_string(entry.listValue.size()) + "\r\n";
+  }
+
+  // -------- LPOP --------
+  if (cmd == "LPOP")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    auto it = gStorage.find(key);
+
+    // -------- Missing key --------
+    if (it == gStorage.end())
+    {
+      if (parsed.size() == 2)
+        return "$-1\r\n"; // single pop → NIL
+      else
+        return "*0\r\n"; // multi pop → empty array
+    }
+
+    Entry &entry = it->second;
+
+    if (entry.type != ValueType::LIST)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    // -------- Single element LPOP --------
+    if (parsed.size() == 2)
+    {
+      if (entry.listValue.empty())
+        return "$-1\r\n";
+
+      string val = entry.listValue.front();
+      entry.listValue.pop_front();
+
+      return "$" + to_string(val.size()) + "\r\n" +
+             val + "\r\n";
+    }
+
+    // -------- Multi element LPOP --------
+    int count = stoi(parsed[2]);
+
+    if (count <= 0 || entry.listValue.empty())
+      return "*0\r\n";
+
+    int k = min(count, (int)entry.listValue.size());
+
+    string response = "*" + to_string(k) + "\r\n";
+
+    for (int i = 0; i < k; i++)
+    {
+      string val = entry.listValue.front();
+      entry.listValue.pop_front();
+
+      response += "$" + to_string(val.size()) + "\r\n" +
+                  val + "\r\n";
+    }
+
+    return response;
+  }
+
+  // -------- BLPOP --------
+  if (cmd == "BLPOP")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    double timeout = stod(parsed[2]);
+
+    auto it = gStorage.find(key);
+
+    if (it != gStorage.end() && it->second.type != ValueType::LIST)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    // Immediate pop if data exists
+    if (it != gStorage.end() &&
+        it->second.type == ValueType::LIST &&
+        !it->second.listValue.empty())
+    {
+      string val = it->second.listValue.front();
+      it->second.listValue.pop_front();
+
+      string resp = "*2\r\n";
+      resp += "$" + to_string(key.size()) + "\r\n" + key + "\r\n";
+      resp += "$" + to_string(val.size()) + "\r\n" + val + "\r\n";
+
+      return resp;
+    }
+
+    long long expire = -1;
+    if (timeout > 0)
+      expire = current_time_ms() + (long long)ceil(timeout * 1000);
+
+    blpopWaiters[key].push_back({client_fd, expire});
+    mark_client_as_blocked(client_fd);
+
+    return ""; // no response now
+  }
+}
+
+// ================= MAIN SERVER =================
+
+int main()
+{
+  int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (server_fd < 0)
+  {
+    cerr << "Failed to create server socket\n";
+    return 1;
+  }
+
+  int reuse = 1;
+  setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+  sockaddr_in server_addr{};
+  server_addr.sin_family = AF_INET;
+  server_addr.sin_addr.s_addr = INADDR_ANY;
+  server_addr.sin_port = htons(6379);
+
+  if (bind(server_fd, (sockaddr *)&server_addr, sizeof(server_addr)) != 0)
+  {
+    cerr << "Bind failed\n";
+    return 1;
+  }
+
+  if (listen(server_fd, 5) != 0)
+  {
+    cerr << "Listen failed\n";
+    return 1;
+  }
+
+  // instead fo single thread-per-client
+  vector<pollfd> poll_fds;
+  poll_fds.push_back({server_fd, POLLIN, 0});
+
+  while (true)
+  {
+    long long now = current_time_ms();
+
+    for (auto &pair : blpopWaiters)
+    {
+      auto &q = pair.second;
+
+      for (int i = 0; i < q.size();)
+      {
+        BlockedClient bc = q[i];
+
+        if (bc.expireTime != -1 && now >= bc.expireTime)
+        {
+          string resp = "*-1\r\n";
+          send(bc.fd, resp.c_str(), resp.size(), 0);
+          unblock_client(bc.fd);
+
+          q.erase(q.begin() + i);
+        }
+        else
+          i++;
+      }
+    }
+
+    int ret = poll(poll_fds.data(), poll_fds.size(), 50);
+    if (ret <= 0)
+      continue;
+
+    for (int i = 0; i < poll_fds.size(); i++)
+    {
+      if (!(poll_fds[i].revents & POLLIN))
+        continue;
+
+      if (poll_fds[i].fd == server_fd)
+      {
+        sockaddr_in client_addr{};
+        socklen_t client_len = sizeof(client_addr);
+
+        // multiple client
+        // concurrent clients handeled
+        // single threaded event loop same as redis
+        int client_fd = accept(server_fd,
+                               (sockaddr *)&client_addr,
+                               &client_len);
+        // O(n)
+        if (client_fd >= 0)
+          poll_fds.push_back({client_fd, POLLIN, 0});
+      }
+      else
+      {
+        char buffer[1024] = {0};
+
+        if (blockedFDs.count(poll_fds[i].fd))
+          continue;
+
+        int bytes_read = recv(poll_fds[i].fd, buffer, sizeof(buffer), 0);
+
+        if (bytes_read <= 0)
+        {
+          blockedFDs.erase(poll_fds[i].fd);
+          close(poll_fds[i].fd);
+          poll_fds.erase(poll_fds.begin() + i);
+          i--;
+        }
+        else
+        {
+          vector<string> parsed = resp_parser(buffer);
+          string response = handle_command(parsed, poll_fds[i].fd);
+
+          if (!response.empty())
+            send(poll_fds[i].fd, response.c_str(), response.size(), 0);
+        }
+      }
+    }
+  }
+
+  close(server_fd);
+  return 0;
+}

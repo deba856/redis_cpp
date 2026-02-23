@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <deque>
+#include <unordered_set>
 
 using namespace std;
 
@@ -33,11 +34,33 @@ struct Entry
 
 unordered_map<string, Entry> gStorage;
 
+// done for BLOP command need to keep tracjk of the blocked clients
+struct BlockedClient
+{
+  int fd;
+  long long expireTime; // -1 if infinite
+};
+
+unordered_map<string, deque<BlockedClient>> blpopWaiters;
+
+// track blocked clients
+unordered_set<int> blockedFDs;
+
 long long current_time_ms()
 {
   return chrono::duration_cast<chrono::milliseconds>(
              chrono::system_clock::now().time_since_epoch())
       .count();
+}
+
+void mark_client_as_blocked(int fd)
+{
+  blockedFDs.insert(fd);
+}
+
+void unblock_client(int fd)
+{
+  blockedFDs.erase(fd);
 }
 
 // ================= RESP PARSER =================
@@ -88,7 +111,7 @@ vector<string> resp_parser(char *arr)
 
 // ================= COMMAND HANDLER =================
 
-string handle_command(const vector<string> &parsed)
+string handle_command(const vector<string> &parsed, int client_fd)
 {
   if (parsed.empty())
     return "-ERR empty command\r\n";
@@ -206,11 +229,29 @@ string handle_command(const vector<string> &parsed)
     }
 
     for (int i = 2; i < parsed.size(); i++)
-    {
       entry.listValue.push_back(parsed[i]);
+
+    int newSize = entry.listValue.size(); // compute BEFORE wake
+
+    auto &queue = blpopWaiters[key];
+
+    while (!queue.empty() && !entry.listValue.empty())
+    {
+      BlockedClient bc = queue.front();
+      queue.pop_front();
+
+      string val = entry.listValue.front();
+      entry.listValue.pop_front();
+
+      string resp = "*2\r\n";
+      resp += "$" + to_string(key.size()) + "\r\n" + key + "\r\n";
+      resp += "$" + to_string(val.size()) + "\r\n" + val + "\r\n";
+
+      send(bc.fd, resp.c_str(), resp.size(), 0);
+      unblock_client(bc.fd);
     }
 
-    return ":" + to_string(entry.listValue.size()) + "\r\n";
+    return ":" + to_string(newSize) + "\r\n";
   }
 
   // -------- LRANGE --------
@@ -297,10 +338,25 @@ string handle_command(const vector<string> &parsed)
     }
 
     for (int i = 2; i < parsed.size(); i++)
-    {
       entry.listValue.push_front(parsed[i]);
-    }
 
+    auto &queue = blpopWaiters[key];
+
+    while (!queue.empty() && !entry.listValue.empty())
+    {
+      BlockedClient bc = queue.front();
+      queue.pop_front();
+
+      string val = entry.listValue.front();
+      entry.listValue.pop_front();
+
+      string resp = "*2\r\n";
+      resp += "$" + to_string(key.size()) + "\r\n" + key + "\r\n";
+      resp += "$" + to_string(val.size()) + "\r\n" + val + "\r\n";
+
+      send(bc.fd, resp.c_str(), resp.size(), 0);
+      unblock_client(bc.fd);
+    }
     return ":" + to_string(entry.listValue.size()) + "\r\n";
   }
 
@@ -328,11 +384,10 @@ string handle_command(const vector<string> &parsed)
   }
 
   // -------- LPOP --------
- 
   if (cmd == "LPOP")
-{
+  {
     if (parsed.size() < 2)
-        return "-ERR wrong number of arguments\r\n";
+      return "-ERR wrong number of arguments\r\n";
 
     string key = parsed[1];
 
@@ -341,35 +396,35 @@ string handle_command(const vector<string> &parsed)
     // -------- Missing key --------
     if (it == gStorage.end())
     {
-        if (parsed.size() == 2)
-            return "$-1\r\n";   // single pop → NIL
-        else
-            return "*0\r\n";    // multi pop → empty array
+      if (parsed.size() == 2)
+        return "$-1\r\n"; // single pop → NIL
+      else
+        return "*0\r\n"; // multi pop → empty array
     }
 
     Entry &entry = it->second;
 
     if (entry.type != ValueType::LIST)
-        return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 
     // -------- Single element LPOP --------
     if (parsed.size() == 2)
     {
-        if (entry.listValue.empty())
-            return "$-1\r\n";
+      if (entry.listValue.empty())
+        return "$-1\r\n";
 
-        string val = entry.listValue.front();
-        entry.listValue.pop_front();
+      string val = entry.listValue.front();
+      entry.listValue.pop_front();
 
-        return "$" + to_string(val.size()) + "\r\n" +
-               val + "\r\n";
+      return "$" + to_string(val.size()) + "\r\n" +
+             val + "\r\n";
     }
 
     // -------- Multi element LPOP --------
     int count = stoi(parsed[2]);
 
     if (count <= 0 || entry.listValue.empty())
-        return "*0\r\n";
+      return "*0\r\n";
 
     int k = min(count, (int)entry.listValue.size());
 
@@ -377,16 +432,54 @@ string handle_command(const vector<string> &parsed)
 
     for (int i = 0; i < k; i++)
     {
-        string val = entry.listValue.front();
-        entry.listValue.pop_front();
+      string val = entry.listValue.front();
+      entry.listValue.pop_front();
 
-        response += "$" + to_string(val.size()) + "\r\n" +
-                    val + "\r\n";
+      response += "$" + to_string(val.size()) + "\r\n" +
+                  val + "\r\n";
     }
 
     return response;
-}
+  }
 
+  // -------- BLPOP --------
+  if (cmd == "BLPOP")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    int timeout = stoi(parsed[2]);
+
+    auto it = gStorage.find(key);
+
+    if (it != gStorage.end() && it->second.type != ValueType::LIST)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    // Immediate pop if data exists
+    if (it != gStorage.end() &&
+        it->second.type == ValueType::LIST &&
+        !it->second.listValue.empty())
+    {
+      string val = it->second.listValue.front();
+      it->second.listValue.pop_front();
+
+      string resp = "*2\r\n";
+      resp += "$" + to_string(key.size()) + "\r\n" + key + "\r\n";
+      resp += "$" + to_string(val.size()) + "\r\n" + val + "\r\n";
+
+      return resp;
+    }
+
+    long long expire = -1;
+    if (timeout > 0)
+      expire = current_time_ms() + timeout * 1000;
+
+    blpopWaiters[key].push_back({client_fd, expire});
+    mark_client_as_blocked(client_fd);
+
+    return ""; // no response now
+  }
 }
 
 // ================= MAIN SERVER =================
@@ -426,7 +519,26 @@ int main()
 
   while (true)
   {
-    int ret = poll(poll_fds.data(), poll_fds.size(), -1);
+    long long now = current_time_ms();
+
+    for (auto &[key, q] : blpopWaiters)
+    {
+      while (!q.empty())
+      {
+        BlockedClient bc = q.front();
+
+        if (bc.expireTime == -1 || bc.expireTime > now)
+          break;
+
+        q.pop_front();
+
+        string resp = "*-1\r\n";
+        send(bc.fd, resp.c_str(), resp.size(), 0);
+        unblock_client(bc.fd);
+      }
+    }
+
+    int ret = poll(poll_fds.data(), poll_fds.size(), 50);
     if (ret <= 0)
       continue;
 
@@ -453,6 +565,10 @@ int main()
       else
       {
         char buffer[1024] = {0};
+
+        if (blockedFDs.count(poll_fds[i].fd))
+          continue;
+
         int bytes_read = recv(poll_fds[i].fd, buffer, sizeof(buffer), 0);
 
         if (bytes_read <= 0)
@@ -464,8 +580,10 @@ int main()
         else
         {
           vector<string> parsed = resp_parser(buffer);
-          string response = handle_command(parsed);
-          send(poll_fds[i].fd, response.c_str(), response.size(), 0);
+          string response = handle_command(parsed, poll_fds[i].fd);
+
+          if (!response.empty())
+            send(poll_fds[i].fd, response.c_str(), response.size(), 0);
         }
       }
     }

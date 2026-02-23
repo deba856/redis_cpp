@@ -326,6 +326,37 @@ string handle_command(const vector<string> &parsed)
 
     return ":" + to_string(entry.listValue.size()) + "\r\n";
   }
+
+  // -------- LPOP --------
+  if (cmd == "LPOP")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    auto it = gStorage.find(key);
+
+    // Key doesn't exist → NIL
+    if (it == gStorage.end())
+      return "$-1\r\n";
+
+    Entry &entry = it->second;
+
+    // Type safety
+    if (entry.type != ValueType::LIST)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    // Empty list → NIL
+    if (entry.listValue.empty())
+      return "$-1\r\n";
+
+    string val = entry.listValue.front();
+    entry.listValue.pop_front();
+
+    return "$" + to_string(val.size()) + "\r\n" +
+           val + "\r\n";
+  }
 }
 
 // ================= MAIN SERVER =================

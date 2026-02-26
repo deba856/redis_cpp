@@ -22,7 +22,14 @@ using namespace std;
 enum class ValueType
 {
   STRING,
-  LIST
+  LIST,
+  STREAM
+};
+
+struct StreamEntry
+{
+  string id;
+  unordered_map<string, string> fields; // key_value pair
 };
 
 struct Entry
@@ -30,7 +37,8 @@ struct Entry
   ValueType type = ValueType::STRING;
   string strValue;
   deque<string> listValue; // for lpush,rpush,lpop,rpop
-  long long expiry = -1;   // epoch milliseconds
+  vector<StreamEntry> streamValue;
+  long long expiry = -1; // epoch milliseconds
 };
 
 unordered_map<string, Entry> gStorage;
@@ -491,6 +499,80 @@ string handle_command(const vector<string> &parsed, int client_fd)
     mark_client_as_blocked(client_fd);
 
     return ""; // no response now
+  }
+
+  // -------- TYPE --------
+  if (cmd == "TYPE")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    auto it = gStorage.find(key);
+
+    if (it == gStorage.end())
+      return "+none\r\n";
+
+    // lazy expiry check
+    if (it->second.expiry != -1 &&
+        current_time_ms() > it->second.expiry)
+    {
+      gStorage.erase(it);
+      return "+none\r\n";
+    }
+
+    if (it->second.type == ValueType::STREAM)
+      return "+stream\r\n";
+      
+    if (it->second.type == ValueType::STRING)
+      return "+string\r\n";
+
+    if (it->second.type == ValueType::LIST)
+      return "+list\r\n";
+
+    return "+none\r\n";
+  }
+
+  // -------- XADD --------
+  if (cmd == "XADD")
+  {
+    // Need: XADD key id field value ...
+    if (parsed.size() < 5 || (parsed.size() - 3) % 2 != 0)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    string id = parsed[2];
+
+    // Safe existence check (avoid operator[] creating STRING)
+    auto it = gStorage.find(key);
+
+    if (it == gStorage.end())
+    {
+      Entry e;
+      e.type = ValueType::STREAM;
+      gStorage[key] = e;
+    }
+
+    Entry &entry = gStorage[key];
+
+    // Type safety
+    if (entry.type != ValueType::STREAM)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    // if (entry.type == ValueType::STREAM)
+    //   return "+stream\r\n";
+    // Build stream entry
+    StreamEntry se;
+    se.id = id;
+
+    for (int i = 3; i < parsed.size(); i += 2)
+      se.fields[parsed[i]] = parsed[i + 1];
+
+    entry.streamValue.push_back(se);
+
+    // Return ID as bulk string
+    return "$" + to_string(id.size()) + "\r\n" + id + "\r\n";
   }
 }
 

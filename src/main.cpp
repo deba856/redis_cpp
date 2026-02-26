@@ -492,6 +492,37 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     return ""; // no response now
   }
+
+  // -------- TYPE --------
+  if (cmd == "TYPE")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    auto it = gStorage.find(key);
+
+    if (it == gStorage.end())
+      return "+none\r\n";
+
+      //lazy expiry check
+    if (it->second.expiry != -1 &&
+        current_time_ms() > it->second.expiry)
+    {
+      gStorage.erase(it);
+      return "+none\r\n";
+    }
+
+    if (it->second.type == ValueType::STRING)
+      return "+string\r\n";
+
+    if (it->second.type == ValueType::LIST)
+      return "+list\r\n";
+
+    return "+none\r\n";
+  }
+  
 }
 
 // ================= MAIN SERVER =================

@@ -15,6 +15,7 @@
 #include <deque>
 #include <unordered_set>
 #include <cmath>
+#include <climits> //for LLONG_MAX
 
 using namespace std;
 
@@ -28,8 +29,10 @@ enum class ValueType
 
 struct StreamEntry
 {
+  long long ms;
+  long long seq;
   string id;
-  unordered_map<string, string> fields; // key_value pair
+  vector<pair<string, string>> fields; // key_value pair
 };
 
 struct Entry
@@ -524,7 +527,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     if (it->second.type == ValueType::STREAM)
       return "+stream\r\n";
-      
+
     if (it->second.type == ValueType::STRING)
       return "+string\r\n";
 
@@ -537,16 +540,45 @@ string handle_command(const vector<string> &parsed, int client_fd)
   // -------- XADD --------
   if (cmd == "XADD")
   {
-    // Need: XADD key id field value ...
     if (parsed.size() < 5 || (parsed.size() - 3) % 2 != 0)
       return "-ERR wrong number of arguments\r\n";
 
     string key = parsed[1];
-    string id = parsed[2];
+    string idStr = parsed[2];
 
-    // Safe existence check (avoid operator[] creating STRING)
+    long long newMs = 0;
+    long long newSeq = 0;
+
+    bool autoSeq = false;
+    bool autoAll = false;
+
+    if (idStr == "*")
+    {
+      autoAll = true;
+    }
+    else
+    {
+      size_t dashPos = idStr.find('-');
+      if (dashPos == string::npos)
+        return "-ERR Invalid stream ID format\r\n";
+
+      string msPart = idStr.substr(0, dashPos);   // milliseconds
+      string seqPart = idStr.substr(dashPos + 1); // sequence
+
+      newMs = stoll(msPart);
+
+      if (seqPart == "*")
+        autoSeq = true;
+      else
+        newSeq = stoll(seqPart);
+    }
+
+    // -------- 0-0 invalid --------
+    if (!autoSeq && !autoAll && newMs == 0 && newSeq == 0)
+      return "-ERR The ID specified in XADD must be greater than 0-0\r\n";
+
+    // -------- Create stream if not exists --------
     auto it = gStorage.find(key);
-
     if (it == gStorage.end())
     {
       Entry e;
@@ -556,23 +588,187 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     Entry &entry = gStorage[key];
 
-    // Type safety
     if (entry.type != ValueType::STREAM)
       return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 
-    // if (entry.type == ValueType::STREAM)
-    //   return "+stream\r\n";
-    // Build stream entry
+    // -------- Generate ID --------
+    if (autoAll)
+    {
+      long long now = current_time_ms();
+
+      if (entry.streamValue.empty())
+      {
+        newMs = now;
+        newSeq = (newMs == 0) ? 1 : 0;
+      }
+      else
+      {
+        StreamEntry &last = entry.streamValue.back();
+
+        if (now > last.ms)
+        {
+          newMs = now;
+          newSeq = 0;
+        }
+        else if (now == last.ms)
+        {
+          newMs = now;
+          newSeq = last.seq + 1;
+        }
+        else
+        {
+          newMs = last.ms;
+          newSeq = last.seq + 1;
+        }
+      }
+    }
+    else if (autoSeq)
+    {
+      if (entry.streamValue.empty())
+      {
+        newSeq = (newMs == 0) ? 1 : 0;
+      }
+      else
+      {
+        StreamEntry &last = entry.streamValue.back();
+
+        if (newMs < last.ms)
+        {
+          return "-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n";
+        }
+        else if (newMs == last.ms)
+        {
+          newSeq = last.seq + 1;
+        }
+        else
+        {
+          newSeq = (newMs == 0) ? 1 : 0;
+        }
+      }
+    }
+    else
+    {
+      // explicit ID validation
+      if (!entry.streamValue.empty())
+      {
+        StreamEntry &last = entry.streamValue.back();
+
+        if (newMs < last.ms ||
+            (newMs == last.ms && newSeq <= last.seq))
+        {
+          return "-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n";
+        }
+      }
+    }
+
+    string finalId = to_string(newMs) + "-" + to_string(newSeq);
+
+    // -------- Create entry --------
     StreamEntry se;
-    se.id = id;
+    se.ms = newMs;
+    se.seq = newSeq;
+    se.id = finalId;
 
     for (int i = 3; i < parsed.size(); i += 2)
-      se.fields[parsed[i]] = parsed[i + 1];
+      se.fields.push_back({parsed[i], parsed[i + 1]});
 
     entry.streamValue.push_back(se);
 
-    // Return ID as bulk string
-    return "$" + to_string(id.size()) + "\r\n" + id + "\r\n";
+    // string finalId = to_string(newMs) + "-" + to_string(newSeq);
+    return "$" + to_string(finalId.size()) + "\r\n" + finalId + "\r\n";
+  }
+
+  // -------- XRANGE --------
+  if (cmd == "XRANGE")
+  {
+    if (parsed.size() < 4)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    string startStr = parsed[2];
+    string endStr = parsed[3];
+
+    auto it = gStorage.find(key);
+    if (it == gStorage.end())
+      return "*0\r\n";
+
+    Entry &entry = it->second;
+
+    if (entry.type != ValueType::STREAM)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    if (entry.streamValue.empty())
+      return "*0\r\n";
+
+    auto parseID = [](string id, bool isStart)
+    {
+      long long ms = 0;
+      long long seq = 0;
+
+      size_t dashPos = id.find('-');
+      if (dashPos == string::npos)
+      {
+        ms = stoll(id);
+        seq = isStart ? 0 : LLONG_MAX;
+      }
+      else
+      {
+        ms = stoll(id.substr(0, dashPos));
+        seq = stoll(id.substr(dashPos + 1));
+      }
+
+      return pair<long long, long long>(ms, seq);
+    };
+
+    auto startPair = parseID(startStr, true);
+    long long startMs = startPair.first;
+    long long startSeq = startPair.second;
+
+    auto endPair = parseID(endStr, false);
+    long long endMs = endPair.first;
+    long long endSeq = endPair.second;
+
+    vector<StreamEntry *> results;
+
+    for (auto &se : entry.streamValue)
+    {
+      bool geStart =
+          (se.ms > startMs) ||
+          (se.ms == startMs && se.seq >= startSeq);
+
+      bool leEnd =
+          (se.ms < endMs) ||
+          (se.ms == endMs && se.seq <= endSeq);
+
+      if (geStart && leEnd)
+        results.push_back(&se);
+    }
+
+    // Build RESP
+    string response = "*" + to_string(results.size()) + "\r\n";
+
+    for (auto *se : results)
+    {
+      response += "*2\r\n";
+
+      // ID
+      response += "$" + to_string(se->id.size()) + "\r\n";
+      response += se->id + "\r\n";
+
+      // Fields array
+      response += "*" + to_string(se->fields.size() * 2) + "\r\n";
+
+      for (auto &kv : se->fields)
+      {
+        response += "$" + to_string(kv.first.size()) + "\r\n";
+        response += kv.first + "\r\n";
+
+        response += "$" + to_string(kv.second.size()) + "\r\n";
+        response += kv.second + "\r\n";
+      }
+    }
+
+    return response;
   }
 }
 

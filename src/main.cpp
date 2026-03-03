@@ -545,21 +545,36 @@ string handle_command(const vector<string> &parsed, int client_fd)
     string key = parsed[1];
     string idStr = parsed[2];
 
-    // -------- Parse ID --------
+    long long newMs = 0;
+    long long newSeq = 0;
+
+    bool autoSeq = false;
+
+    // -------- Detect ms-* format --------
     size_t dashPos = idStr.find('-');
     if (dashPos == string::npos)
       return "-ERR Invalid stream ID format\r\n";
 
-    long long newMs = stoll(idStr.substr(0, dashPos));   // milliseconds
-    long long newSeq = stoll(idStr.substr(dashPos + 1)); // sequencenumber
+    string msPart = idStr.substr(0, dashPos);
+    string seqPart = idStr.substr(dashPos + 1);
 
-    // -------- 0-0 check --------
-    if (newMs == 0 && newSeq == 0)
+    newMs = stoll(msPart);
+
+    if (seqPart == "*")
+    {
+      autoSeq = true;
+    }
+    else
+    {
+      newSeq = stoll(seqPart);
+    }
+
+    // -------- 0-0 invalid --------
+    if (!autoSeq && newMs == 0 && newSeq == 0)
       return "-ERR The ID specified in XADD must be greater than 0-0\r\n";
 
     // -------- Create stream if not exists --------
     auto it = gStorage.find(key);
-
     if (it == gStorage.end())
     {
       Entry e;
@@ -572,30 +587,66 @@ string handle_command(const vector<string> &parsed, int client_fd)
     if (entry.type != ValueType::STREAM)
       return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 
-    // -------- Validate against last entry --------
-    if (!entry.streamValue.empty())
+    // -------- Auto-generate sequence --------
+    if (autoSeq)
     {
-      StreamEntry &last = entry.streamValue.back();
-
-      if (newMs < last.ms ||
-          (newMs == last.ms && newSeq <= last.seq))
+      if (entry.streamValue.empty())
       {
-        return "-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n";
+        if (newMs == 0)
+          newSeq = 1;
+        else
+          newSeq = 0;
+      }
+      else
+      {
+        StreamEntry &last = entry.streamValue.back();
+
+        if (newMs < last.ms)
+        {
+          return "-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n";
+        }
+        else if (newMs == last.ms)
+        {
+          newSeq = last.seq + 1;
+        }
+        else
+        {
+          if (newMs == 0)
+            newSeq = 1;
+          else
+            newSeq = 0;
+        }
+      }
+    }
+    else
+    {
+      // -------- Explicit validation --------
+      if (!entry.streamValue.empty())
+      {
+        StreamEntry &last = entry.streamValue.back();
+
+        if (newMs < last.ms ||
+            (newMs == last.ms && newSeq <= last.seq))
+        {
+          return "-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n";
+        }
       }
     }
 
-    // -------- Create new stream entry --------
+    string finalId = to_string(newMs) + "-" + to_string(newSeq);
+
+    // -------- Create entry --------
     StreamEntry se;
     se.ms = newMs;
     se.seq = newSeq;
-    se.id = idStr;
+    se.id = finalId;
 
     for (int i = 3; i < parsed.size(); i += 2)
       se.fields[parsed[i]] = parsed[i + 1];
 
     entry.streamValue.push_back(se);
 
-    return "$" + to_string(idStr.size()) + "\r\n" + idStr + "\r\n";
+    return "$" + to_string(finalId.size()) + "\r\n" + finalId + "\r\n";
   }
 }
 

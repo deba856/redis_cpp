@@ -549,28 +549,31 @@ string handle_command(const vector<string> &parsed, int client_fd)
     long long newSeq = 0;
 
     bool autoSeq = false;
+    bool autoAll = false;
 
-    // -------- Detect ms-* format --------
-    size_t dashPos = idStr.find('-');
-    if (dashPos == string::npos)
-      return "-ERR Invalid stream ID format\r\n";
-
-    string msPart = idStr.substr(0, dashPos);
-    string seqPart = idStr.substr(dashPos + 1);
-
-    newMs = stoll(msPart);
-
-    if (seqPart == "*")
+    if (idStr == "*")
     {
-      autoSeq = true;
+      autoAll = true;
     }
     else
     {
-      newSeq = stoll(seqPart);
+      size_t dashPos = idStr.find('-');
+      if (dashPos == string::npos)
+        return "-ERR Invalid stream ID format\r\n";
+
+      string msPart = idStr.substr(0, dashPos);   // milliseconds
+      string seqPart = idStr.substr(dashPos + 1); // sequence
+
+      newMs = stoll(msPart);
+
+      if (seqPart == "*")
+        autoSeq = true;
+      else
+        newSeq = stoll(seqPart);
     }
 
     // -------- 0-0 invalid --------
-    if (!autoSeq && newMs == 0 && newSeq == 0)
+    if (!autoSeq && !autoAll && newMs == 0 && newSeq == 0)
       return "-ERR The ID specified in XADD must be greater than 0-0\r\n";
 
     // -------- Create stream if not exists --------
@@ -587,15 +590,42 @@ string handle_command(const vector<string> &parsed, int client_fd)
     if (entry.type != ValueType::STREAM)
       return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 
-    // -------- Auto-generate sequence --------
-    if (autoSeq)
+    // -------- Generate ID --------
+    if (autoAll)
+    {
+      long long now = current_time_ms();
+
+      if (entry.streamValue.empty())
+      {
+        newMs = now;
+        newSeq = (newMs == 0) ? 1 : 0;
+      }
+      else
+      {
+        StreamEntry &last = entry.streamValue.back();
+
+        if (now > last.ms)
+        {
+          newMs = now;
+          newSeq = 0;
+        }
+        else if (now == last.ms)
+        {
+          newMs = now;
+          newSeq = last.seq + 1;
+        }
+        else
+        {
+          newMs = last.ms;
+          newSeq = last.seq + 1;
+        }
+      }
+    }
+    else if (autoSeq)
     {
       if (entry.streamValue.empty())
       {
-        if (newMs == 0)
-          newSeq = 1;
-        else
-          newSeq = 0;
+        newSeq = (newMs == 0) ? 1 : 0;
       }
       else
       {
@@ -611,16 +641,13 @@ string handle_command(const vector<string> &parsed, int client_fd)
         }
         else
         {
-          if (newMs == 0)
-            newSeq = 1;
-          else
-            newSeq = 0;
+          newSeq = (newMs == 0) ? 1 : 0;
         }
       }
     }
     else
     {
-      // -------- Explicit validation --------
+      // explicit ID validation
       if (!entry.streamValue.empty())
       {
         StreamEntry &last = entry.streamValue.back();
@@ -646,6 +673,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     entry.streamValue.push_back(se);
 
+    // string finalId = to_string(newMs) + "-" + to_string(newSeq);
     return "$" + to_string(finalId.size()) + "\r\n" + finalId + "\r\n";
   }
 }

@@ -15,6 +15,7 @@
 #include <deque>
 #include <unordered_set>
 #include <cmath>
+#include <climits> //for LLONG_MAX
 
 using namespace std;
 
@@ -31,7 +32,7 @@ struct StreamEntry
   long long ms;
   long long seq;
   string id;
-  unordered_map<string, string> fields; // key_value pair
+  vector<pair<string, string>> fields; // key_value pair
 };
 
 struct Entry
@@ -669,12 +670,105 @@ string handle_command(const vector<string> &parsed, int client_fd)
     se.id = finalId;
 
     for (int i = 3; i < parsed.size(); i += 2)
-      se.fields[parsed[i]] = parsed[i + 1];
+      se.fields.push_back({parsed[i], parsed[i + 1]});
 
     entry.streamValue.push_back(se);
 
     // string finalId = to_string(newMs) + "-" + to_string(newSeq);
     return "$" + to_string(finalId.size()) + "\r\n" + finalId + "\r\n";
+  }
+
+  // -------- XRANGE --------
+  if (cmd == "XRANGE")
+  {
+    if (parsed.size() < 4)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    string startStr = parsed[2];
+    string endStr = parsed[3];
+
+    auto it = gStorage.find(key);
+    if (it == gStorage.end())
+      return "*0\r\n";
+
+    Entry &entry = it->second;
+
+    if (entry.type != ValueType::STREAM)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    if (entry.streamValue.empty())
+      return "*0\r\n";
+
+    auto parseID = [](string id, bool isStart)
+    {
+      long long ms = 0;
+      long long seq = 0;
+
+      size_t dashPos = id.find('-');
+      if (dashPos == string::npos)
+      {
+        ms = stoll(id);
+        seq = isStart ? 0 : LLONG_MAX;
+      }
+      else
+      {
+        ms = stoll(id.substr(0, dashPos));
+        seq = stoll(id.substr(dashPos + 1));
+      }
+
+      return pair<long long, long long>(ms, seq);
+    };
+
+    auto startPair = parseID(startStr, true);
+    long long startMs = startPair.first;
+    long long startSeq = startPair.second;
+
+    auto endPair = parseID(endStr, false);
+    long long endMs = endPair.first;
+    long long endSeq = endPair.second;
+
+    vector<StreamEntry *> results;
+
+    for (auto &se : entry.streamValue)
+    {
+      bool geStart =
+          (se.ms > startMs) ||
+          (se.ms == startMs && se.seq >= startSeq);
+
+      bool leEnd =
+          (se.ms < endMs) ||
+          (se.ms == endMs && se.seq <= endSeq);
+
+      if (geStart && leEnd)
+        results.push_back(&se);
+    }
+
+    // Build RESP
+    string response = "*" + to_string(results.size()) + "\r\n";
+
+    for (auto *se : results)
+    {
+      response += "*2\r\n";
+
+      // ID
+      response += "$" + to_string(se->id.size()) + "\r\n";
+      response += se->id + "\r\n";
+
+      // Fields array
+      response += "*" + to_string(se->fields.size() * 2) + "\r\n";
+
+      for (auto &kv : se->fields)
+      {
+        response += "$" + to_string(kv.first.size()) + "\r\n";
+        response += kv.first + "\r\n";
+
+        response += "$" + to_string(kv.second.size()) + "\r\n";
+        response += kv.second + "\r\n";
+      }
+    }
+
+    return response;
   }
 }
 

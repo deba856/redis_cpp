@@ -711,6 +711,11 @@ string handle_command(const vector<string> &parsed, int client_fd)
         return pair<long long, long long>(0, 0);
       }
       
+      if (id == "+")
+      {
+        return pair<long long, long long>(LLONG_MAX, LLONG_MAX);
+      }
+
       size_t dashPos = id.find('-');
       if (dashPos == string::npos)
       {

@@ -69,6 +69,17 @@ unordered_map<string, deque<BlockedClient>> blpopWaiters;
 // track blocked clients
 unordered_set<int> blockedFDs;
 
+struct XReadBlockedClient
+{
+  int fd;
+  string key;
+  long long startMs;
+  long long startSeq;
+  long long expireTime;
+};
+
+vector<XReadBlockedClient> xreadWaiters;
+
 long long current_time_ms()
 {
   return chrono::duration_cast<chrono::milliseconds>(
@@ -674,6 +685,57 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     entry.streamValue.push_back(se);
 
+    // for xread block part
+    for (int i = 0; i < xreadWaiters.size();)
+    {
+      auto &bc = xreadWaiters[i];
+
+      if (bc.key != key)
+      {
+        i++;
+        continue;
+      }
+
+      if ((newMs > bc.startMs) ||
+          (newMs == bc.startMs && newSeq > bc.startSeq))
+      {
+        string resp;
+
+        resp += "*1\r\n";
+        resp += "*2\r\n";
+
+        resp += "$" + to_string(key.size()) + "\r\n";
+        resp += key + "\r\n";
+
+        resp += "*1\r\n";
+        resp += "*2\r\n";
+
+        resp += "$" + to_string(finalId.size()) + "\r\n";
+        resp += finalId + "\r\n";
+
+        resp += "*" + to_string(se.fields.size() * 2) + "\r\n";
+
+        for (auto &kv : se.fields)
+        {
+          resp += "$" + to_string(kv.first.size()) + "\r\n";
+          resp += kv.first + "\r\n";
+
+          resp += "$" + to_string(kv.second.size()) + "\r\n";
+          resp += kv.second + "\r\n";
+        }
+
+        send(bc.fd, resp.c_str(), resp.size(), 0);
+
+        unblock_client(bc.fd);
+
+        xreadWaiters.erase(xreadWaiters.begin() + i);
+      }
+      else
+      {
+        i++;
+      }
+    }
+
     // string finalId = to_string(newMs) + "-" + to_string(newSeq);
     return "$" + to_string(finalId.size()) + "\r\n" + finalId + "\r\n";
   }
@@ -785,16 +847,23 @@ string handle_command(const vector<string> &parsed, int client_fd)
   // -------- XREAD --------
   if (cmd == "XREAD")
   {
-    if (parsed.size() < 4)
+
+    bool blocking = false;
+    long long timeout = 0;
+
+    int idx = 1;
+
+    if (parsed[1] == "BLOCK" || parsed[1] == "block")
+    {
+      blocking = true;
+      timeout = stoll(parsed[2]);
+      idx = 3;
+    }
+
+    if (parsed[idx] != "STREAMS" && parsed[idx] != "streams")
       return "-ERR wrong number of arguments\r\n";
 
-    string keyword = parsed[1];
-    transform(keyword.begin(), keyword.end(), keyword.begin(), ::toupper);
-
-    if (keyword != "STREAMS")
-      return "-ERR wrong number of arguments\r\n";
-
-    int remain = parsed.size() - 2;
+    int remain = parsed.size() - (idx + 1);
 
     if (remain % 2 != 0)
       return "-ERR wrong number of arguments\r\n";
@@ -805,10 +874,10 @@ string handle_command(const vector<string> &parsed, int client_fd)
     vector<string> ids(n);
 
     for (int i = 0; i < n; i++)
-      keys[i] = parsed[2 + i];
+      keys[i] = parsed[idx + 1 + i];
 
     for (int i = 0; i < n; i++)
-      ids[i] = parsed[2 + n + i];
+      ids[i] = parsed[idx + 1 + n + i];
 
     vector<string> streams;
 
@@ -906,8 +975,48 @@ string handle_command(const vector<string> &parsed, int client_fd)
       streams.push_back(streamResp);
     }
 
+    // wait
     if (streams.empty())
+    {
+      if (blocking)
+      {
+        long long expire = current_time_ms() + timeout;
+
+        for (int i = 0; i < n; i++)
+        {
+          string key = keys[i];
+          string idStr = ids[i];
+
+          long long startMs = 0;
+          long long startSeq = 0;
+
+          size_t dash = idStr.find('-');
+
+          if (dash == string::npos)
+          {
+            startMs = stoll(idStr);
+            startSeq = 0;
+          }
+          else
+          {
+            startMs = stoll(idStr.substr(0, dash));
+            startSeq = stoll(idStr.substr(dash + 1));
+          }
+
+          xreadWaiters.push_back({client_fd,
+                                  key,
+                                  startMs,
+                                  startSeq,
+                                  expire});
+        }
+
+        mark_client_as_blocked(client_fd);
+
+        return "";
+      }
+
       return "*0\r\n";
+    }
 
     string response = "*" + to_string(streams.size()) + "\r\n";
 
@@ -957,6 +1066,7 @@ int main()
   {
     long long now = current_time_ms();
 
+    // ---------- BLPOP TIMEOUT ----------
     for (auto &pair : blpopWaiters)
     {
       auto &q = pair.second;
@@ -969,15 +1079,40 @@ int main()
         {
           string resp = "*-1\r\n";
           send(bc.fd, resp.c_str(), resp.size(), 0);
+
           unblock_client(bc.fd);
 
           q.erase(q.begin() + i);
         }
         else
+        {
           i++;
+        }
       }
     }
 
+    // ---------- XREAD BLOCK TIMEOUT ----------
+    for (int i = 0; i < xreadWaiters.size();)
+    {
+      auto &bc = xreadWaiters[i];
+
+      if (bc.expireTime != -1 && now >= bc.expireTime)
+      {
+        string resp = "*-1\r\n";
+
+        send(bc.fd, resp.c_str(), resp.size(), 0);
+
+        unblock_client(bc.fd);
+
+        xreadWaiters.erase(xreadWaiters.begin() + i);
+      }
+      else
+      {
+        i++;
+      }
+    }
+
+    // ---------- POLL ----------
     int ret = poll(poll_fds.data(), poll_fds.size(), 50);
     if (ret <= 0)
       continue;
@@ -992,13 +1127,10 @@ int main()
         sockaddr_in client_addr{};
         socklen_t client_len = sizeof(client_addr);
 
-        // multiple client
-        // concurrent clients handeled
-        // single threaded event loop same as redis
         int client_fd = accept(server_fd,
                                (sockaddr *)&client_addr,
                                &client_len);
-        // O(n)
+
         if (client_fd >= 0)
           poll_fds.push_back({client_fd, POLLIN, 0});
       }
@@ -1021,7 +1153,9 @@ int main()
         else
         {
           buffer[bytes_read] = '\0';
+
           vector<string> parsed = resp_parser(buffer);
+
           string response = handle_command(parsed, poll_fds[i].fd);
 
           if (!response.empty())

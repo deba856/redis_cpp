@@ -710,7 +710,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
       {
         return pair<long long, long long>(0, 0);
       }
-      
+
       if (id == "+")
       {
         return pair<long long, long long>(LLONG_MAX, LLONG_MAX);
@@ -767,6 +767,80 @@ string handle_command(const vector<string> &parsed, int client_fd)
       response += se->id + "\r\n";
 
       // Fields array
+      response += "*" + to_string(se->fields.size() * 2) + "\r\n";
+
+      for (auto &kv : se->fields)
+      {
+        response += "$" + to_string(kv.first.size()) + "\r\n";
+        response += kv.first + "\r\n";
+
+        response += "$" + to_string(kv.second.size()) + "\r\n";
+        response += kv.second + "\r\n";
+      }
+    }
+
+    return response;
+  }
+
+  // -------- XREAD --------
+  if (cmd == "XREAD")
+  {
+    if (parsed.size() != 4)
+      return "-ERR wrong number of arguments\r\n";
+
+    string keyword = parsed[1];
+    transform(keyword.begin(), keyword.end(), keyword.begin(), ::toupper);
+
+    if (keyword != "STREAMS")
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[2];
+    string idStr = parsed[3];
+
+    auto it = gStorage.find(key);
+    if (it == gStorage.end())
+      return "*0\r\n";
+
+    Entry &entry = it->second;
+
+    if (entry.type != ValueType::STREAM)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    size_t dashPos = idStr.find('-');
+    long long startMs = stoll(idStr.substr(0, dashPos));
+    long long startSeq = stoll(idStr.substr(dashPos + 1));
+
+    vector<StreamEntry *> results;
+
+    for (auto &se : entry.streamValue)
+    {
+      bool greater =
+          (se.ms > startMs) ||
+          (se.ms == startMs && se.seq > startSeq);
+
+      if (greater)
+        results.push_back(&se);
+    }
+
+    if (results.empty())
+      return "*0\r\n";
+
+    string response = "*1\r\n";
+
+    response += "*2\r\n";
+
+    response += "$" + to_string(key.size()) + "\r\n";
+    response += key + "\r\n";
+
+    response += "*" + to_string(results.size()) + "\r\n";
+
+    for (auto *se : results)
+    {
+      response += "*2\r\n";
+
+      response += "$" + to_string(se->id.size()) + "\r\n";
+      response += se->id + "\r\n";
+
       response += "*" + to_string(se->fields.size() * 2) + "\r\n";
 
       for (auto &kv : se->fields)

@@ -705,6 +705,12 @@ string handle_command(const vector<string> &parsed, int client_fd)
       long long ms = 0;
       long long seq = 0;
 
+      // XRANGE start can be "-"
+      if (id == "-")
+      {
+        return pair<long long, long long>(0, 0);
+      }
+      
       size_t dashPos = id.find('-');
       if (dashPos == string::npos)
       {

@@ -785,7 +785,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
   // -------- XREAD --------
   if (cmd == "XREAD")
   {
-    if (parsed.size() != 4)
+    if (parsed.size() < 4)
       return "-ERR wrong number of arguments\r\n";
 
     string keyword = parsed[1];
@@ -794,64 +794,125 @@ string handle_command(const vector<string> &parsed, int client_fd)
     if (keyword != "STREAMS")
       return "-ERR wrong number of arguments\r\n";
 
-    string key = parsed[2];
-    string idStr = parsed[3];
+    int remain = parsed.size() - 2;
 
-    auto it = gStorage.find(key);
-    if (it == gStorage.end())
-      return "*0\r\n";
+    if (remain % 2 != 0)
+      return "-ERR wrong number of arguments\r\n";
 
-    Entry &entry = it->second;
+    int n = remain / 2;
 
-    if (entry.type != ValueType::STREAM)
-      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    vector<string> keys(n);
+    vector<string> ids(n);
 
-    size_t dashPos = idStr.find('-');
-    long long startMs = stoll(idStr.substr(0, dashPos));
-    long long startSeq = stoll(idStr.substr(dashPos + 1));
+    for (int i = 0; i < n; i++)
+      keys[i] = parsed[2 + i];
 
-    vector<StreamEntry *> results;
+    for (int i = 0; i < n; i++)
+      ids[i] = parsed[2 + n + i];
 
-    for (auto &se : entry.streamValue)
+    vector<string> streams;
+
+    for (int i = 0; i < n; i++)
     {
-      bool greater =
-          (se.ms > startMs) ||
-          (se.ms == startMs && se.seq > startSeq);
+      string key = keys[i];
+      string idStr = ids[i];
 
-      if (greater)
-        results.push_back(&se);
-    }
+      auto it = gStorage.find(key);
+      if (it == gStorage.end())
+        continue;
 
-    if (results.empty())
-      return "*0\r\n";
+      Entry &entry = it->second;
 
-    string response = "*1\r\n";
+      if (entry.type != ValueType::STREAM)
+        continue;
 
-    response += "*2\r\n";
+      long long startMs = 0;
+      long long startSeq = 0;
 
-    response += "$" + to_string(key.size()) + "\r\n";
-    response += key + "\r\n";
-
-    response += "*" + to_string(results.size()) + "\r\n";
-
-    for (auto *se : results)
-    {
-      response += "*2\r\n";
-
-      response += "$" + to_string(se->id.size()) + "\r\n";
-      response += se->id + "\r\n";
-
-      response += "*" + to_string(se->fields.size() * 2) + "\r\n";
-
-      for (auto &kv : se->fields)
+      if (idStr == "$")
       {
-        response += "$" + to_string(kv.first.size()) + "\r\n";
-        response += kv.first + "\r\n";
-
-        response += "$" + to_string(kv.second.size()) + "\r\n";
-        response += kv.second + "\r\n";
+        if (!entry.streamValue.empty())
+        {
+          auto &last = entry.streamValue.back();
+          startMs = last.ms;
+          startSeq = last.seq;
+        }
       }
+      else
+      {
+        size_t dash = idStr.find('-');
+
+        try
+        {
+          if (dash == string::npos)
+          {
+            startMs = stoll(idStr);
+            startSeq = 0;
+          }
+          else
+          {
+            startMs = stoll(idStr.substr(0, dash));
+            startSeq = stoll(idStr.substr(dash + 1));
+          }
+        }
+        catch (...)
+        {
+          return "*0\r\n";
+        }
+      }
+
+      vector<StreamEntry *> results;
+
+      for (auto &se : entry.streamValue)
+      {
+        if ((se.ms > startMs) ||
+            (se.ms == startMs && se.seq > startSeq))
+        {
+          results.push_back(&se);
+        }
+      }
+
+      if (results.empty())
+        continue;
+
+      string streamResp;
+
+      streamResp += "*2\r\n";
+
+      streamResp += "$" + to_string(key.size()) + "\r\n";
+      streamResp += key + "\r\n";
+
+      streamResp += "*" + to_string(results.size()) + "\r\n";
+
+      for (auto *se : results)
+      {
+        streamResp += "*2\r\n";
+
+        streamResp += "$" + to_string(se->id.size()) + "\r\n";
+        streamResp += se->id + "\r\n";
+
+        streamResp += "*" + to_string(se->fields.size() * 2) + "\r\n";
+
+        for (auto &kv : se->fields)
+        {
+          streamResp += "$" + to_string(kv.first.size()) + "\r\n";
+          streamResp += kv.first + "\r\n";
+
+          streamResp += "$" + to_string(kv.second.size()) + "\r\n";
+          streamResp += kv.second + "\r\n";
+        }
+      }
+
+      streams.push_back(streamResp);
     }
+
+    if (streams.empty())
+      return "*0\r\n";
+
+    string response = "*" + to_string(streams.size()) + "\r\n";
+
+    for (auto &s : streams)
+      response += s;
 
     return response;
   }
@@ -943,7 +1004,7 @@ int main()
       }
       else
       {
-        char buffer[1024] = {0};
+        char buffer[4096] = {0};
 
         if (blockedFDs.count(poll_fds[i].fd))
           continue;
@@ -959,6 +1020,7 @@ int main()
         }
         else
         {
+          buffer[bytes_read] = '\0';
           vector<string> parsed = resp_parser(buffer);
           string response = handle_command(parsed, poll_fds[i].fd);
 

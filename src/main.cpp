@@ -982,7 +982,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
       {
         long long expire = -1;
 
-        //indefinte blocking for 0
+        // indefinte blocking for 0
         if (timeout > 0)
           expire = current_time_ms() + timeout;
 
@@ -994,17 +994,38 @@ string handle_command(const vector<string> &parsed, int client_fd)
           long long startMs = 0;
           long long startSeq = 0;
 
-          size_t dash = idStr.find('-');
+          auto it = gStorage.find(key);
 
-          if (dash == string::npos)
+          if (idStr == "$")
           {
-            startMs = stoll(idStr);
-            startSeq = 0;
+            if (it != gStorage.end() &&
+                it->second.type == ValueType::STREAM &&
+                !it->second.streamValue.empty())
+            {
+              auto &last = it->second.streamValue.back();
+              startMs = last.ms;
+              startSeq = last.seq;
+            }
+            else
+            {
+              startMs = 0;
+              startSeq = 0;
+            }
           }
           else
           {
-            startMs = stoll(idStr.substr(0, dash));
-            startSeq = stoll(idStr.substr(dash + 1));
+            size_t dash = idStr.find('-');
+
+            if (dash == string::npos)
+            {
+              startMs = stoll(idStr);
+              startSeq = 0;
+            }
+            else
+            {
+              startMs = stoll(idStr.substr(0, dash));
+              startSeq = stoll(idStr.substr(dash + 1));
+            }
           }
 
           xreadWaiters.push_back({client_fd,

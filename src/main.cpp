@@ -1076,7 +1076,8 @@ string handle_command(const vector<string> &parsed, int client_fd)
     Entry &entry = it->second;
 
     // -- -- -- --Wrong type-- -- -- --
-    if (entry.type != ValueType::STRING) return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    if (entry.type != ValueType::STRING)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 
     long long val;
 
@@ -1094,6 +1095,12 @@ string handle_command(const vector<string> &parsed, int client_fd)
     entry.strValue = to_string(val);
 
     return ":" + to_string(val) + "\r\n";
+  }
+
+  // -------- MULTI --------
+  if (cmd == "MULTI")
+  {
+    return "+OK\r\n";
   }
 }
 

@@ -80,6 +80,11 @@ struct XReadBlockedClient
 
 vector<XReadBlockedClient> xreadWaiters;
 
+// Transaction state per client
+// we will keep track of the transaction...
+unordered_map<int, bool> inTransaction;
+unordered_map<int, vector<vector<string>>> transactionQueue;
+
 long long current_time_ms()
 {
   return chrono::duration_cast<chrono::milliseconds>(
@@ -147,12 +152,21 @@ vector<string> resp_parser(char *arr)
 
 string handle_command(const vector<string> &parsed, int client_fd)
 {
-  if (parsed.empty())
-    return "-ERR empty command\r\n";
 
+  
+  if (parsed.empty())
+  return "-ERR empty command\r\n";
+  
   string cmd = parsed[0];
   transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
-
+  
+  // If inside MULTI → queue commands
+  if (inTransaction[client_fd] && cmd != "EXEC" && cmd != "MULTI")
+  {
+    transactionQueue[client_fd].push_back(parsed);
+    return "+QUEUED\r\n";
+  }
+  
   // -------- PING --------
   if (cmd == "PING")
     return "+PONG\r\n";
@@ -1100,7 +1114,36 @@ string handle_command(const vector<string> &parsed, int client_fd)
   // -------- MULTI --------
   if (cmd == "MULTI")
   {
+    inTransaction[client_fd] = true;
+    transactionQueue[client_fd].clear();
     return "+OK\r\n";
+  }
+
+  // -------- EXEC --------
+  if (cmd == "EXEC")
+  {
+    if (!inTransaction[client_fd])
+      return "-ERR EXEC without MULTI\r\n";
+
+    auto &queue = transactionQueue[client_fd];
+
+    string response = "*" + to_string(queue.size()) + "\r\n";
+
+    inTransaction[client_fd] = false;
+
+    for (auto &cmdParsed : queue)
+    {
+      string r = handle_command(cmdParsed, client_fd);
+
+      if (r.empty())
+        r = "$-1\r\n";
+
+      response += r;
+    }
+
+    queue.clear();
+
+    return response;
   }
 }
 

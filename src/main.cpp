@@ -153,20 +153,19 @@ vector<string> resp_parser(char *arr)
 string handle_command(const vector<string> &parsed, int client_fd)
 {
 
-  
   if (parsed.empty())
-  return "-ERR empty command\r\n";
-  
+    return "-ERR empty command\r\n";
+
   string cmd = parsed[0];
   transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
-  
+
   // If inside MULTI → queue commands
-  if (inTransaction[client_fd] && cmd != "EXEC" && cmd != "MULTI")
+  if (inTransaction[client_fd] && cmd != "EXEC" && cmd != "MULTI" && cmd != "DISCARD")
   {
     transactionQueue[client_fd].push_back(parsed);
     return "+QUEUED\r\n";
   }
-  
+
   // -------- PING --------
   if (cmd == "PING")
     return "+PONG\r\n";
@@ -1144,6 +1143,18 @@ string handle_command(const vector<string> &parsed, int client_fd)
     queue.clear();
 
     return response;
+  }
+
+  // -------- DISCARD --------
+  if (cmd == "DISCARD")
+  {
+    if (!inTransaction[client_fd])
+      return "-ERR DISCARD without MULTI\r\n";
+
+    transactionQueue[client_fd].clear();
+    inTransaction[client_fd] = false;
+
+    return "+OK\r\n";
   }
 }
 

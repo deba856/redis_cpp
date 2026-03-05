@@ -1050,6 +1050,33 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     return response;
   }
+
+  // -------- INCR --------
+  if (cmd == "INCR")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    auto it = gStorage.find(key);
+
+    if (it == gStorage.end())
+      return "-ERR key does not exist\r\n"; // later stage will change this
+
+    Entry &entry = it->second;
+
+    if (entry.type != ValueType::STRING)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    long long val = stoll(entry.strValue);
+
+    val++;
+
+    entry.strValue = to_string(val);
+
+    return ":" + to_string(val) + "\r\n";
+  }
 }
 
 // ================= MAIN SERVER =================

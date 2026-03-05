@@ -980,7 +980,11 @@ string handle_command(const vector<string> &parsed, int client_fd)
     {
       if (blocking)
       {
-        long long expire = current_time_ms() + timeout;
+        long long expire = -1;
+
+        //indefinte blocking for 0
+        if (timeout > 0)
+          expire = current_time_ms() + timeout;
 
         for (int i = 0; i < n; i++)
         {

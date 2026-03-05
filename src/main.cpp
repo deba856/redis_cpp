@@ -69,6 +69,22 @@ unordered_map<string, deque<BlockedClient>> blpopWaiters;
 // track blocked clients
 unordered_set<int> blockedFDs;
 
+struct XReadBlockedClient
+{
+  int fd;
+  string key;
+  long long startMs;
+  long long startSeq;
+  long long expireTime;
+};
+
+vector<XReadBlockedClient> xreadWaiters;
+
+// Transaction state per client
+// we will keep track of the transaction...
+unordered_map<int, bool> inTransaction;
+unordered_map<int, vector<vector<string>>> transactionQueue;
+
 long long current_time_ms()
 {
   return chrono::duration_cast<chrono::milliseconds>(
@@ -136,11 +152,19 @@ vector<string> resp_parser(char *arr)
 
 string handle_command(const vector<string> &parsed, int client_fd)
 {
+
   if (parsed.empty())
     return "-ERR empty command\r\n";
 
   string cmd = parsed[0];
   transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
+
+  // If inside MULTI → queue commands
+  if (inTransaction[client_fd] && cmd != "EXEC" && cmd != "MULTI" && cmd != "DISCARD")
+  {
+    transactionQueue[client_fd].push_back(parsed);
+    return "+QUEUED\r\n";
+  }
 
   // -------- PING --------
   if (cmd == "PING")
@@ -674,6 +698,57 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     entry.streamValue.push_back(se);
 
+    // for xread block part
+    for (int i = 0; i < xreadWaiters.size();)
+    {
+      auto &bc = xreadWaiters[i];
+
+      if (bc.key != key)
+      {
+        i++;
+        continue;
+      }
+
+      if ((newMs > bc.startMs) ||
+          (newMs == bc.startMs && newSeq > bc.startSeq))
+      {
+        string resp;
+
+        resp += "*1\r\n";
+        resp += "*2\r\n";
+
+        resp += "$" + to_string(key.size()) + "\r\n";
+        resp += key + "\r\n";
+
+        resp += "*1\r\n";
+        resp += "*2\r\n";
+
+        resp += "$" + to_string(finalId.size()) + "\r\n";
+        resp += finalId + "\r\n";
+
+        resp += "*" + to_string(se.fields.size() * 2) + "\r\n";
+
+        for (auto &kv : se.fields)
+        {
+          resp += "$" + to_string(kv.first.size()) + "\r\n";
+          resp += kv.first + "\r\n";
+
+          resp += "$" + to_string(kv.second.size()) + "\r\n";
+          resp += kv.second + "\r\n";
+        }
+
+        send(bc.fd, resp.c_str(), resp.size(), 0);
+
+        unblock_client(bc.fd);
+
+        xreadWaiters.erase(xreadWaiters.begin() + i);
+      }
+      else
+      {
+        i++;
+      }
+    }
+
     // string finalId = to_string(newMs) + "-" + to_string(newSeq);
     return "$" + to_string(finalId.size()) + "\r\n" + finalId + "\r\n";
   }
@@ -704,6 +779,17 @@ string handle_command(const vector<string> &parsed, int client_fd)
     {
       long long ms = 0;
       long long seq = 0;
+
+      // XRANGE start can be "-"
+      if (id == "-")
+      {
+        return pair<long long, long long>(0, 0);
+      }
+
+      if (id == "+")
+      {
+        return pair<long long, long long>(LLONG_MAX, LLONG_MAX);
+      }
 
       size_t dashPos = id.find('-');
       if (dashPos == string::npos)
@@ -770,6 +856,306 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     return response;
   }
+
+  // -------- XREAD --------
+  if (cmd == "XREAD")
+  {
+
+    bool blocking = false;
+    long long timeout = 0;
+
+    int idx = 1;
+
+    if (parsed[1] == "BLOCK" || parsed[1] == "block")
+    {
+      blocking = true;
+      timeout = stoll(parsed[2]);
+      idx = 3;
+    }
+
+    if (parsed[idx] != "STREAMS" && parsed[idx] != "streams")
+      return "-ERR wrong number of arguments\r\n";
+
+    int remain = parsed.size() - (idx + 1);
+
+    if (remain % 2 != 0)
+      return "-ERR wrong number of arguments\r\n";
+
+    int n = remain / 2;
+
+    vector<string> keys(n);
+    vector<string> ids(n);
+
+    for (int i = 0; i < n; i++)
+      keys[i] = parsed[idx + 1 + i];
+
+    for (int i = 0; i < n; i++)
+      ids[i] = parsed[idx + 1 + n + i];
+
+    vector<string> streams;
+
+    for (int i = 0; i < n; i++)
+    {
+      string key = keys[i];
+      string idStr = ids[i];
+
+      auto it = gStorage.find(key);
+      if (it == gStorage.end())
+        continue;
+
+      Entry &entry = it->second;
+
+      if (entry.type != ValueType::STREAM)
+        continue;
+
+      long long startMs = 0;
+      long long startSeq = 0;
+
+      if (idStr == "$")
+      {
+        if (!entry.streamValue.empty())
+        {
+          auto &last = entry.streamValue.back();
+          startMs = last.ms;
+          startSeq = last.seq;
+        }
+      }
+      else
+      {
+        size_t dash = idStr.find('-');
+
+        try
+        {
+          if (dash == string::npos)
+          {
+            startMs = stoll(idStr);
+            startSeq = 0;
+          }
+          else
+          {
+            startMs = stoll(idStr.substr(0, dash));
+            startSeq = stoll(idStr.substr(dash + 1));
+          }
+        }
+        catch (...)
+        {
+          return "*0\r\n";
+        }
+      }
+
+      vector<StreamEntry *> results;
+
+      for (auto &se : entry.streamValue)
+      {
+        if ((se.ms > startMs) ||
+            (se.ms == startMs && se.seq > startSeq))
+        {
+          results.push_back(&se);
+        }
+      }
+
+      if (results.empty())
+        continue;
+
+      string streamResp;
+
+      streamResp += "*2\r\n";
+
+      streamResp += "$" + to_string(key.size()) + "\r\n";
+      streamResp += key + "\r\n";
+
+      streamResp += "*" + to_string(results.size()) + "\r\n";
+
+      for (auto *se : results)
+      {
+        streamResp += "*2\r\n";
+
+        streamResp += "$" + to_string(se->id.size()) + "\r\n";
+        streamResp += se->id + "\r\n";
+
+        streamResp += "*" + to_string(se->fields.size() * 2) + "\r\n";
+
+        for (auto &kv : se->fields)
+        {
+          streamResp += "$" + to_string(kv.first.size()) + "\r\n";
+          streamResp += kv.first + "\r\n";
+
+          streamResp += "$" + to_string(kv.second.size()) + "\r\n";
+          streamResp += kv.second + "\r\n";
+        }
+      }
+
+      streams.push_back(streamResp);
+    }
+
+    // wait
+    if (streams.empty())
+    {
+      if (blocking)
+      {
+        long long expire = -1;
+
+        // indefinte blocking for 0
+        if (timeout > 0)
+          expire = current_time_ms() + timeout;
+
+        for (int i = 0; i < n; i++)
+        {
+          string key = keys[i];
+          string idStr = ids[i];
+
+          long long startMs = 0;
+          long long startSeq = 0;
+
+          auto it = gStorage.find(key);
+
+          if (idStr == "$")
+          {
+            if (it != gStorage.end() &&
+                it->second.type == ValueType::STREAM &&
+                !it->second.streamValue.empty())
+            {
+              auto &last = it->second.streamValue.back();
+              startMs = last.ms;
+              startSeq = last.seq;
+            }
+            else
+            {
+              startMs = 0;
+              startSeq = 0;
+            }
+          }
+          else
+          {
+            size_t dash = idStr.find('-');
+
+            if (dash == string::npos)
+            {
+              startMs = stoll(idStr);
+              startSeq = 0;
+            }
+            else
+            {
+              startMs = stoll(idStr.substr(0, dash));
+              startSeq = stoll(idStr.substr(dash + 1));
+            }
+          }
+
+          xreadWaiters.push_back({client_fd,
+                                  key,
+                                  startMs,
+                                  startSeq,
+                                  expire});
+        }
+
+        mark_client_as_blocked(client_fd);
+
+        return "";
+      }
+
+      return "*0\r\n";
+    }
+
+    string response = "*" + to_string(streams.size()) + "\r\n";
+
+    for (auto &s : streams)
+      response += s;
+
+    return response;
+  }
+
+  // -------- INCR --------
+  if (cmd == "INCR")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    auto it = gStorage.find(key);
+
+    // -------- Key does not exist --------
+    if (it == gStorage.end())
+    {
+      Entry e;
+      e.type = ValueType::STRING;
+      e.strValue = "1";
+
+      gStorage[key] = e;
+
+      return ":1\r\n";
+    }
+
+    Entry &entry = it->second;
+
+    // -- -- -- --Wrong type-- -- -- --
+    if (entry.type != ValueType::STRING)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    long long val;
+
+    try
+    {
+      val = stoll(entry.strValue);
+    }
+    catch (...)
+    {
+      return "-ERR value is not an integer or out of range\r\n";
+    }
+
+    val++;
+
+    entry.strValue = to_string(val);
+
+    return ":" + to_string(val) + "\r\n";
+  }
+
+  // -------- MULTI --------
+  if (cmd == "MULTI")
+  {
+    inTransaction[client_fd] = true;
+    transactionQueue[client_fd].clear();
+    return "+OK\r\n";
+  }
+
+  // -------- EXEC --------
+  if (cmd == "EXEC")
+  {
+    if (!inTransaction[client_fd])
+      return "-ERR EXEC without MULTI\r\n";
+
+    auto &queue = transactionQueue[client_fd];
+
+    string response = "*" + to_string(queue.size()) + "\r\n";
+
+    inTransaction[client_fd] = false;
+
+    for (auto &cmdParsed : queue)
+    {
+      string r = handle_command(cmdParsed, client_fd);
+
+      if (r.empty())
+        r = "$-1\r\n";
+
+      response += r;
+    }
+
+    queue.clear();
+
+    return response;
+  }
+
+  // -------- DISCARD --------
+  if (cmd == "DISCARD")
+  {
+    if (!inTransaction[client_fd])
+      return "-ERR DISCARD without MULTI\r\n";
+
+    transactionQueue[client_fd].clear();
+    inTransaction[client_fd] = false;
+
+    return "+OK\r\n";
+  }
 }
 
 // ================= MAIN SERVER =================
@@ -811,6 +1197,7 @@ int main()
   {
     long long now = current_time_ms();
 
+    // ---------- BLPOP TIMEOUT ----------
     for (auto &pair : blpopWaiters)
     {
       auto &q = pair.second;
@@ -823,15 +1210,40 @@ int main()
         {
           string resp = "*-1\r\n";
           send(bc.fd, resp.c_str(), resp.size(), 0);
+
           unblock_client(bc.fd);
 
           q.erase(q.begin() + i);
         }
         else
+        {
           i++;
+        }
       }
     }
 
+    // ---------- XREAD BLOCK TIMEOUT ----------
+    for (int i = 0; i < xreadWaiters.size();)
+    {
+      auto &bc = xreadWaiters[i];
+
+      if (bc.expireTime != -1 && now >= bc.expireTime)
+      {
+        string resp = "*-1\r\n";
+
+        send(bc.fd, resp.c_str(), resp.size(), 0);
+
+        unblock_client(bc.fd);
+
+        xreadWaiters.erase(xreadWaiters.begin() + i);
+      }
+      else
+      {
+        i++;
+      }
+    }
+
+    // ---------- POLL ----------
     int ret = poll(poll_fds.data(), poll_fds.size(), 50);
     if (ret <= 0)
       continue;
@@ -846,19 +1258,16 @@ int main()
         sockaddr_in client_addr{};
         socklen_t client_len = sizeof(client_addr);
 
-        // multiple client
-        // concurrent clients handeled
-        // single threaded event loop same as redis
         int client_fd = accept(server_fd,
                                (sockaddr *)&client_addr,
                                &client_len);
-        // O(n)
+
         if (client_fd >= 0)
           poll_fds.push_back({client_fd, POLLIN, 0});
       }
       else
       {
-        char buffer[1024] = {0};
+        char buffer[4096] = {0};
 
         if (blockedFDs.count(poll_fds[i].fd))
           continue;
@@ -874,7 +1283,10 @@ int main()
         }
         else
         {
+          buffer[bytes_read] = '\0';
+
           vector<string> parsed = resp_parser(buffer);
+
           string response = handle_command(parsed, poll_fds[i].fd);
 
           if (!response.empty())

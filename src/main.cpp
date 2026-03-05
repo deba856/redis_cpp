@@ -1075,10 +1075,19 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     Entry &entry = it->second;
 
-    if (entry.type != ValueType::STRING)
-      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    // -- -- -- --Wrong type-- -- -- --
+    if (entry.type != ValueType::STRING) return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 
-    long long val = stoll(entry.strValue);
+    long long val;
+
+    try
+    {
+      val = stoll(entry.strValue);
+    }
+    catch (...)
+    {
+      return "-ERR value is not an integer or out of range\r\n";
+    }
 
     val++;
 

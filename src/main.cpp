@@ -1061,8 +1061,17 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     auto it = gStorage.find(key);
 
+    // -------- Key does not exist --------
     if (it == gStorage.end())
-      return "-ERR key does not exist\r\n"; // later stage will change this
+    {
+      Entry e;
+      e.type = ValueType::STRING;
+      e.strValue = "1";
+
+      gStorage[key] = e;
+
+      return ":1\r\n";
+    }
 
     Entry &entry = it->second;
 

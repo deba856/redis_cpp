@@ -146,7 +146,6 @@ void send_psync(int sock)
   send(sock, msg.c_str(), msg.size(), 0);
 }
 
-
 long long current_time_ms()
 {
   return chrono::duration_cast<chrono::milliseconds>(
@@ -1247,6 +1246,12 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     return "$0\r\n\r\n";
   }
+
+  // -------- REPLCONF --------
+  if (cmd == "REPLCONF")//for server need to responds to this command when replicas send this command
+  {
+    return "+OK\r\n";
+  }
 }
 
 // once you got the masterport  then replica connect to server (create socket then connect and respond to PING")
@@ -1323,7 +1328,7 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
       read_master_response(master_fd); // read +OK
 
       send_psync(master_fd);
-      read_master_response(master_fd);//FULLRESYNC 
+      read_master_response(master_fd); // FULLRESYNC
     }
   }
 

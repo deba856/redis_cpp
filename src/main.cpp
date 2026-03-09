@@ -1156,19 +1156,44 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     return "+OK\r\n";
   }
+
+  // -------- INFO --------
+  if (cmd == "INFO") // information about the server here only the replication part
+  {
+    string section = "";
+
+    if (parsed.size() >= 2)
+    {
+      section = parsed[1];
+      transform(section.begin(), section.end(), section.begin(), ::tolower);
+    }
+
+    if (section == "replication")
+    {
+      string info;
+
+      info += "# Replication\r\n";
+      info += "role:master\r\n";
+
+      return "$" + to_string(info.size()) + "\r\n" + info + "\r\n";
+    }
+
+    return "$0\r\n\r\n";
+  }
 }
 
 // ================= MAIN SERVER =================
 
 int main(int argc, char *argv[]) // for multiple servers in different prt
 {
-// Replication stage will run something like:
+  // Replication stage will run something like:
 
-// master: 6379
-// replica1: 6380
-// replica2: 6381
+  // master: 6379
+  // replica1: 6380
+  // replica2: 6381
 
-// So multiple Redis instances run simultaneously.
+  // So multiple Redis instances run simultaneously.
+
   int port = 6379; // by default port
   for (int i = 1; i < argc; i++)
   {

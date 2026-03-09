@@ -16,8 +16,41 @@
 #include <unordered_set>
 #include <cmath>
 #include <climits> //for LLONG_MAX
+// #include <openssl/bio.h>
+// #include <openssl/evp.h>
+// #include <openssl/buffer.h>
 
 using namespace std;
+
+// // base64 decoder for FULLRESYNC of RDB files
+// string base64_decode(const string &input)
+// {
+//   BIO *bio, *b64;
+//   int decodeLen = input.size();
+//   vector<char> buffer(decodeLen);
+
+//   bio = BIO_new_mem_buf(input.data(), input.size());
+//   b64 = BIO_new(BIO_f_base64());
+//   bio = BIO_push(b64, bio);
+
+//   BIO_set_flags(bio, BIO_FLAGS_BASE64_NO_NL);
+
+//   int len = BIO_read(bio, buffer.data(), buffer.size());
+//   BIO_free_all(bio);
+
+//   return string(buffer.data(), len);
+// }
+
+// string empty_rdb_base64 = "UkVESVMwMDA5+glyZWRpcy12ZXIDNy4yLjAA";
+// string empty_rdb = base64_decode(empty_rdb_base64);
+
+string empty_rdb =
+    "\x52\x45\x44\x49\x53\x30\x30\x30\x39\xfa\x09\x72\x65\x64\x69\x73\x2d"
+    "\x76\x65\x72\x05\x37\x2e\x32\x2e\x30\xfa\x0a\x72\x65\x64\x69\x73\x2d"
+    "\x62\x69\x74\x73\xc0\x40\xfa\x05\x63\x74\x69\x6d\x65\xc2\x6d\x08\xbc"
+    "\x65\xfa\x08\x75\x73\x65\x64\x2d\x6d\x65\x6d\xc2\xb0\xc4\x10\x00\xfa"
+    "\x08\x61\x6f\x66\x2d\x62\x61\x73\x65\xc0\x00\xff\xf0\x6e\x3b\xfe\xc0"
+    "\xff\x5a\xa2";
 
 // ================= STORAGE =================
 enum class ValueType
@@ -1256,8 +1289,16 @@ string handle_command(const vector<string> &parsed, int client_fd)
   // -------- PSYNC --------
   if (cmd == "PSYNC")
   {
-    string response = "+FULLRESYNC " + masterReplId + " 0\r\n";
-    return response;
+    string resp = "+FULLRESYNC " + masterReplId + " 0\r\n";
+
+    send(client_fd, resp.c_str(), resp.size(), 0);
+
+    string header = "$" + to_string(empty_rdb.size()) + "\r\n";
+    send(client_fd, header.c_str(), header.size(), 0);
+
+    send(client_fd, empty_rdb.c_str(), empty_rdb.size(), 0);
+
+    return "";
   }
 }
 

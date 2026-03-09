@@ -52,6 +52,7 @@ string empty_rdb =
     "\x08\x61\x6f\x66\x2d\x62\x61\x73\x65\xc0\x00\xff\xf0\x6e\x3b\xfe\xc0"
     "\xff\x5a\xa2";
 
+vector<int> replicas;
 // ================= STORAGE =================
 enum class ValueType
 {
@@ -1295,11 +1296,13 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     string header = "$" + to_string(empty_rdb.size()) + "\r\n";
     send(client_fd, header.c_str(), header.size(), 0);
-
     send(client_fd, empty_rdb.c_str(), empty_rdb.size(), 0);
+
+    replicas.push_back(client_fd); // remember the tcp connection of replicas to master which is used for command propagation
 
     return "";
   }
+
 }
 
 // once you got the masterport  then replica connect to server (create socket then connect and respond to PING")
@@ -1501,7 +1504,7 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
         }
         else
         {
-          buffer[bytes_read] = '\0';
+          string raw(buffer, bytes_read);
 
           vector<string> parsed = resp_parser(buffer);
 
@@ -1509,6 +1512,23 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
 
           if (!response.empty())
             send(poll_fds[i].fd, response.c_str(), response.size(), 0);
+
+          // propagate write commands
+          if (!parsed.empty())
+          {
+            string cmd = parsed[0];
+            transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
+
+            //-------SET-------
+            if (cmd == "SET")
+            {
+              for (int fd : replicas)
+              {
+                send(fd, raw.c_str(), raw.size(), 0);
+              }
+            }
+          }
+
         }
       }
     }

@@ -1160,8 +1160,26 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
 // ================= MAIN SERVER =================
 
-int main()
+int main(int argc, char *argv[]) // for multiple servers in different prt
 {
+// Replication stage will run something like:
+
+// master: 6379
+// replica1: 6380
+// replica2: 6381
+
+// So multiple Redis instances run simultaneously.
+  int port = 6379; // by default port
+  for (int i = 1; i < argc; i++)
+  {
+    string arg = argv[i];
+    if (arg == "--port" && i + 1 < argc)
+    {
+      port = stoi(argv[i + 1]);
+      i++;
+    }
+  }
+
   int server_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_fd < 0)
   {
@@ -1175,7 +1193,7 @@ int main()
   sockaddr_in server_addr{};
   server_addr.sin_family = AF_INET;
   server_addr.sin_addr.s_addr = INADDR_ANY;
-  server_addr.sin_port = htons(6379);
+  server_addr.sin_port = htons(port);
 
   if (bind(server_fd, (sockaddr *)&server_addr, sizeof(server_addr)) != 0)
   {

@@ -85,6 +85,11 @@ vector<XReadBlockedClient> xreadWaiters;
 unordered_map<int, bool> inTransaction;
 unordered_map<int, vector<vector<string>>> transactionQueue;
 
+// for replication INFO
+bool isReplica = false;
+string masterHost = "";
+int masterPort = 0;
+
 long long current_time_ms()
 {
   return chrono::duration_cast<chrono::milliseconds>(
@@ -1173,7 +1178,10 @@ string handle_command(const vector<string> &parsed, int client_fd)
       string info;
 
       info += "# Replication\r\n";
-      info += "role:master\r\n";
+      if (isReplica)
+        info += "role:slave\r\n";
+      else
+        info += "role:master\r\n";
 
       return "$" + to_string(info.size()) + "\r\n" + info + "\r\n";
     }
@@ -1201,6 +1209,19 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
     if (arg == "--port" && i + 1 < argc)
     {
       port = stoi(argv[i + 1]);
+      i++;
+    }
+    else if (arg == "--replicaof" && i + 1 < argc)
+    {
+      // localhost 6379
+      string repl = argv[i + 1];
+
+      size_t space = repl.find(' ');
+      masterHost = repl.substr(0, space);
+      masterPort = stoi(repl.substr(space + 1));
+
+      isReplica = true;
+
       i++;
     }
   }

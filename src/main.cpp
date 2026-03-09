@@ -53,6 +53,8 @@ string empty_rdb =
     "\xff\x5a\xa2";
 
 vector<int> replicas;
+int master_fd = -1; // global master socket connectuion
+
 // ================= STORAGE =================
 enum class ValueType
 {
@@ -179,6 +181,14 @@ void send_psync(int sock)
 
   send(sock, msg.c_str(), msg.size(), 0);
 }
+
+void read_rdb_file(int sock)
+{
+  char buffer[4096];
+  recv(sock, buffer, sizeof(buffer), 0);
+}
+
+
 
 long long current_time_ms()
 {
@@ -1302,7 +1312,6 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     return "";
   }
-
 }
 
 // once you got the masterport  then replica connect to server (create socket then connect and respond to PING")
@@ -1362,7 +1371,7 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
     }
   }
 
-  int master_fd = -1;
+  vector<pollfd> poll_fds;
   if (isReplica)
   {
     master_fd = connect_to_master();
@@ -1380,6 +1389,15 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
 
       send_psync(master_fd);
       read_master_response(master_fd); // FULLRESYNC
+      read_rdb_file(master_fd);        // skip the RDB
+
+      // add master connection to poll loop
+      struct pollfd p;
+      p.fd = master_fd;
+      p.events = POLLIN;
+      p.revents = 0;
+
+      poll_fds.push_back(p);
     }
   }
 
@@ -1411,7 +1429,6 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
   }
 
   // instead fo single thread-per-client
-  vector<pollfd> poll_fds;
   poll_fds.push_back({server_fd, POLLIN, 0});
 
   while (true)
@@ -1486,6 +1503,25 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
         if (client_fd >= 0)
           poll_fds.push_back({client_fd, POLLIN, 0});
       }
+      // handle command for replicas
+      else if (poll_fds[i].fd == master_fd)
+      {
+        char buffer[4096];
+        int bytes = recv(master_fd, buffer, sizeof(buffer), 0);
+
+        if (bytes <= 0)
+          continue;
+
+        vector<string> parsed = resp_parser(buffer);
+
+        if (!parsed.empty())
+        {
+          // execute command locally
+          handle_command(parsed, master_fd);
+
+          // DO NOT send response
+        }
+      }
       else
       {
         char buffer[4096] = {0};
@@ -1520,6 +1556,7 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
             transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
 
             //-------SET-------
+            // this ensure that the command propagating is live (updates)
             if (cmd == "SET")
             {
               for (int fd : replicas)
@@ -1528,7 +1565,6 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
               }
             }
           }
-
         }
       }
     }

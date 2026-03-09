@@ -93,6 +93,13 @@ int masterPort = 0;
 string masterReplId = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
 long long masterReplOffset = 0;
 
+void send_ping_to_master(int sock)
+{
+  string ping = "*1\r\n$4\r\nPING\r\n";
+
+  send(sock, ping.c_str(), ping.size(), 0);
+}
+
 long long current_time_ms()
 {
   return chrono::duration_cast<chrono::milliseconds>(
@@ -1195,6 +1202,27 @@ string handle_command(const vector<string> &parsed, int client_fd)
   }
 }
 
+// once you got the masterport  then replica connect to server (create socket then connect and respond to PING")
+int connect_to_master()
+{
+  int sock = socket(AF_INET, SOCK_STREAM, 0);
+  if (sock < 0)
+    return -1;
+
+  sockaddr_in master_addr{};
+  master_addr.sin_family = AF_INET;
+  master_addr.sin_port = htons(masterPort);
+
+  inet_pton(AF_INET, masterHost.c_str(), &master_addr.sin_addr);
+
+  if (connect(sock, (sockaddr *)&master_addr, sizeof(master_addr)) < 0)
+  {
+    close(sock);
+    return -1;
+  }
+  return sock;
+}
+
 // ================= MAIN SERVER =================
 
 int main(int argc, char *argv[]) // for multiple servers in different prt
@@ -1230,6 +1258,18 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
       i++;
     }
   }
+
+  int master_fd = -1;
+  if (isReplica)
+  {
+    master_fd = connect_to_master();
+
+    if (master_fd >= 0)
+    {
+      send_ping_to_master(master_fd);
+    }
+  }
+  
 
   int server_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_fd < 0)

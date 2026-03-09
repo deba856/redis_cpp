@@ -102,7 +102,6 @@ void read_master_response(int sock)
   recv(sock, buffer, sizeof(buffer), 0);
 }
 
-
 void send_ping_to_master(int sock)
 {
   string ping = "*1\r\n$4\r\nPING\r\n";
@@ -134,6 +133,19 @@ void send_replconf_capa(int sock)
 
   send(sock, msg.c_str(), msg.size(), 0);
 }
+
+void send_psync(int sock)
+{
+  string msg;
+
+  msg += "*3\r\n";
+  msg += "$5\r\nPSYNC\r\n";
+  msg += "$1\r\n?\r\n";
+  msg += "$2\r\n-1\r\n";
+
+  send(sock, msg.c_str(), msg.size(), 0);
+}
+
 
 long long current_time_ms()
 {
@@ -1309,6 +1321,9 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
 
       send_replconf_capa(master_fd);
       read_master_response(master_fd); // read +OK
+
+      send_psync(master_fd);
+      read_master_response(master_fd);//FULLRESYNC 
     }
   }
 

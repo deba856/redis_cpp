@@ -93,11 +93,46 @@ int masterPort = 0;
 string masterReplId = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
 long long masterReplOffset = 0;
 
+// three steps of replications
+// PING
+// PEPLCONF -- listning port,capa psync2
+void read_master_response(int sock)
+{
+  char buffer[1024];
+  recv(sock, buffer, sizeof(buffer), 0);
+}
+
+
 void send_ping_to_master(int sock)
 {
   string ping = "*1\r\n$4\r\nPING\r\n";
 
   send(sock, ping.c_str(), ping.size(), 0);
+}
+
+void send_replconf_listening_port(int sock, int port)
+{
+  string p = to_string(port);
+
+  string msg = "*3\r\n";
+  msg += "$8\r\nREPLCONF\r\n";
+  msg += "$14\r\nlistening-port\r\n";
+  msg += "$" + to_string(p.size()) + "\r\n";
+  msg += p + "\r\n";
+
+  send(sock, msg.c_str(), msg.size(), 0);
+}
+
+void send_replconf_capa(int sock)
+{
+  string msg;
+
+  msg += "*3\r\n";
+  msg += "$8\r\nREPLCONF\r\n";
+  msg += "$4\r\ncapa\r\n";
+  msg += "$6\r\npsync2\r\n";
+
+  send(sock, msg.c_str(), msg.size(), 0);
 }
 
 long long current_time_ms()
@@ -1267,9 +1302,15 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
     if (master_fd >= 0)
     {
       send_ping_to_master(master_fd);
+      read_master_response(master_fd); // read +PONG
+
+      send_replconf_listening_port(master_fd, port);
+      read_master_response(master_fd); // read +OK
+
+      send_replconf_capa(master_fd);
+      read_master_response(master_fd); // read +OK
     }
   }
-  
 
   int server_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_fd < 0)

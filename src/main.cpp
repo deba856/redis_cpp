@@ -188,8 +188,6 @@ void read_rdb_file(int sock)
   recv(sock, buffer, sizeof(buffer), 0);
 }
 
-
-
 long long current_time_ms()
 {
   return chrono::duration_cast<chrono::milliseconds>(
@@ -1371,36 +1369,6 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
     }
   }
 
-  vector<pollfd> poll_fds;
-  if (isReplica)
-  {
-    master_fd = connect_to_master();
-
-    if (master_fd >= 0)
-    {
-      send_ping_to_master(master_fd);
-      read_master_response(master_fd); // read +PONG
-
-      send_replconf_listening_port(master_fd, port);
-      read_master_response(master_fd); // read +OK
-
-      send_replconf_capa(master_fd);
-      read_master_response(master_fd); // read +OK
-
-      send_psync(master_fd);
-      read_master_response(master_fd); // FULLRESYNC
-      read_rdb_file(master_fd);        // skip the RDB
-
-      // add master connection to poll loop
-      struct pollfd p;
-      p.fd = master_fd;
-      p.events = POLLIN;
-      p.revents = 0;
-
-      poll_fds.push_back(p);
-    }
-  }
-
   int server_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_fd < 0)
   {
@@ -1428,8 +1396,42 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
     return 1;
   }
 
-  // instead fo single thread-per-client
-  poll_fds.push_back({server_fd, POLLIN, 0});
+  vector<pollfd> poll_fds;
+
+  struct pollfd p;
+  p.fd = server_fd;
+  p.events = POLLIN;
+  p.revents = 0;
+  poll_fds.push_back(p);
+
+  if (isReplica)
+  {
+    master_fd = connect_to_master();
+
+    if (master_fd >= 0)
+    {
+      send_ping_to_master(master_fd);
+      read_master_response(master_fd); // read +PONG
+
+      send_replconf_listening_port(master_fd, port);
+      read_master_response(master_fd); // read +OK
+
+      send_replconf_capa(master_fd);
+      read_master_response(master_fd); // read +OK
+
+      send_psync(master_fd);
+      read_master_response(master_fd); // FULLRESYNC
+      read_rdb_file(master_fd);        // skip the RDB
+
+      // add master connection to poll loop
+      struct pollfd mp;
+      mp.fd = master_fd;
+      mp.events = POLLIN;
+      mp.revents = 0;
+
+      poll_fds.push_back(mp);
+    }
+  }
 
   while (true)
   {
@@ -1514,12 +1516,46 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
 
         vector<string> parsed = resp_parser(buffer);
 
-        if (!parsed.empty())
+        string data(buffer, bytes);
+
+        int pos = 0;
+        //previously it only see the first command ignore all
+        
+        while (pos < data.size())
         {
-          // execute command locally
+          vector<string> parsed = resp_parser((char *)data.c_str() + pos);
+
+          if (parsed.empty())
+            break;
+
           handle_command(parsed, master_fd);
 
-          // DO NOT send response
+          // move position forward
+          int consumed = 0;
+
+          consumed += 1; // *
+          while (data[pos + consumed] != '\r')
+            consumed++;
+          consumed += 2;
+
+          int argc = stoi(data.substr(pos + 1, consumed - 3));
+
+          for (int i = 0; i < argc; i++)
+          {
+            consumed += 1; // $
+            int len = 0;
+            int j = pos + consumed;
+            while (data[j] != '\r')
+            {
+              len = len * 10 + (data[j] - '0');
+              j++;
+            }
+
+            consumed += (j - (pos + consumed)) + 2;
+            consumed += len + 2;
+          }
+
+          pos += consumed;
         }
       }
       else

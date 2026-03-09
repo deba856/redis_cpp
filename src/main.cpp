@@ -1248,9 +1248,16 @@ string handle_command(const vector<string> &parsed, int client_fd)
   }
 
   // -------- REPLCONF --------
-  if (cmd == "REPLCONF")//for server need to responds to this command when replicas send this command
+  if (cmd == "REPLCONF") // for server need to responds to this command when replicas send this command
   {
     return "+OK\r\n";
+  }
+
+  // -------- PSYNC --------
+  if (cmd == "PSYNC")
+  {
+    string response = "+FULLRESYNC " + masterReplId + " 0\r\n";
+    return response;
   }
 }
 

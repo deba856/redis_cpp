@@ -90,6 +90,9 @@ bool isReplica = false;
 string masterHost = "";
 int masterPort = 0;
 
+string masterReplId = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
+long long masterReplOffset = 0;
+
 long long current_time_ms()
 {
   return chrono::duration_cast<chrono::milliseconds>(
@@ -1182,6 +1185,8 @@ string handle_command(const vector<string> &parsed, int client_fd)
         info += "role:slave\r\n";
       else
         info += "role:master\r\n";
+      info += "master_replid:" + masterReplId + "\r\n";
+      info += "master_repl_offset:" + to_string(masterReplOffset) + "\r\n";
 
       return "$" + to_string(info.size()) + "\r\n" + info + "\r\n";
     }

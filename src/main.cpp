@@ -1562,7 +1562,7 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
           for (int i = 0; i < num; i++)
           {
             if (pos >= masterBuffer.size() || masterBuffer[pos] != '$')
-              return 0;
+              break;
 
             pos++;
 
@@ -1571,13 +1571,13 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
               lenStr += masterBuffer[pos++];
 
             if (pos + 1 >= masterBuffer.size())
-              return 0;
+              break;
 
             int len = stoi(lenStr);
             pos += 2;
 
             if (pos + len + 2 > masterBuffer.size())
-              return 0;
+              break;
 
             parsed.push_back(masterBuffer.substr(pos, len));
 
@@ -1587,10 +1587,8 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
           if (parsed.empty())
             break;
 
-          // Apply command locally
           handle_command(parsed, master_fd);
 
-          // Remove processed command from buffer
           masterBuffer.erase(0, pos);
         }
       }
@@ -1616,23 +1614,24 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
         {
           string raw(buffer, bytes_read);
 
-          vector<string> parsed = resp_parser(buffer);
-          if (parsed.empty())
-            continue;
+          int pos = 0;
 
-          string response = handle_command(parsed, poll_fds[i].fd);
-
-          if (!response.empty())
-            send(poll_fds[i].fd, response.c_str(), response.size(), 0);
-
-          // propagate write commands
-          if (!parsed.empty())
+          while (pos < bytes_read)
           {
+            vector<string> parsed = resp_parser(buffer + pos);
+
+            if (parsed.empty())
+              break;
+
+            string response = handle_command(parsed, poll_fds[i].fd);
+
+            if (!response.empty())
+              send(poll_fds[i].fd, response.c_str(), response.size(), 0);
+
+            // propagate write commands
             string cmd = parsed[0];
             transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
 
-            //-------SET-------
-            // this ensure that the command propagating is live (updates)
             if (cmd == "SET")
             {
               for (int fd : replicas)
@@ -1640,6 +1639,35 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
                 send(fd, raw.c_str(), raw.size(), 0);
               }
             }
+
+            int consumed = 0;
+
+            consumed += 1;
+
+            while (buffer[pos + consumed] != '\r')
+              consumed++;
+
+            consumed += 2;
+
+            int num = stoi(string(buffer + pos + 1, consumed - 3));
+
+            for (int j = 0; j < num; j++)
+            {
+              consumed++;
+
+              int lenStart = pos + consumed;
+
+              while (buffer[pos + consumed] != '\r')
+                consumed++;
+
+              int len = stoi(string(buffer + lenStart, consumed - lenStart));
+
+              consumed += 2;
+              consumed += len;
+              consumed += 2;
+            }
+
+            pos += consumed;
           }
         }
       }

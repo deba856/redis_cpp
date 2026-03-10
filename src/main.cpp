@@ -1531,62 +1531,64 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
       else if (poll_fds[i].fd == master_fd)
       {
         char buffer[4096];
-        int bytes = recv(master_fd, buffer, sizeof(buffer), 0);
 
+        int bytes = recv(master_fd, buffer, sizeof(buffer) - 1, 0);
         if (bytes <= 0)
           continue;
-
-        buffer[bytes] = '\0';
-        vector<string> parsed = resp_parser(buffer);
-
-        // process only the first command
-        // but TCP can have multiple commands
-        //  if (!parsed.empty())
-        //  {
-        //    // execute command locally
-        //    handle_command(parsed, master_fd);
-
-        //   // DO NOT send response
-        // }
 
         int pos = 0;
 
         while (pos < bytes)
         {
-          vector<string> parsed = resp_parser(buffer + pos);
+          if (buffer[pos] != '*')
+            break;
+
+          int tmp = pos + 1;
+          string numStr;
+
+          while (tmp < bytes && buffer[tmp] != '\r')
+            numStr += buffer[tmp++];
+
+          if (tmp + 1 >= bytes)
+            break;
+
+          int num = stoi(numStr);
+          tmp += 2;
+
+          vector<string> parsed;
+
+          for (int i = 0; i < num; i++)
+          {
+            if (tmp >= bytes || buffer[tmp] != '$')
+              return 0;
+
+            tmp++;
+
+            string lenStr;
+            while (tmp < bytes && buffer[tmp] != '\r')
+              lenStr += buffer[tmp++];
+
+            if (tmp + 1 >= bytes)
+              break;
+
+            int len = stoi(lenStr);
+            tmp += 2;
+
+            if (tmp + len + 2 > bytes)
+              break;
+
+            parsed.push_back(string(buffer + tmp, len));
+
+            tmp += len + 2;
+          }
 
           if (parsed.empty())
             break;
 
+          // Execute command locally but DO NOT send response
           handle_command(parsed, master_fd);
 
-          // move pos forward by computing RESP length
-          int consumed = 0;
-
-          consumed += 1; // '*'
-
-          while (buffer[pos + consumed] != '\r')
-            consumed++;
-          consumed += 2;
-
-          int num = stoi(string(buffer + pos + 1, consumed - 3));
-
-          for (int i = 0; i < num; i++)
-          {
-            consumed++; // '$'
-
-            int lenStart = pos + consumed;
-            while (buffer[pos + consumed] != '\r')
-              consumed++;
-
-            int len = stoi(string(buffer + lenStart, consumed - lenStart));
-            consumed += 2;
-
-            consumed += len;
-            consumed += 2;
-          }
-
-          pos += consumed;
+          pos = tmp;
         }
       }
       else
@@ -1596,7 +1598,9 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
         if (blockedFDs.count(poll_fds[i].fd))
           continue;
 
-        int bytes_read = recv(poll_fds[i].fd, buffer, sizeof(buffer), 0);
+        int bytes_read = recv(poll_fds[i].fd, buffer, sizeof(buffer) - 1, 0);
+        if (bytes_read > 0)
+          buffer[bytes_read] = '\0';
 
         if (bytes_read <= 0)
         {
@@ -1610,6 +1614,8 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
           string raw(buffer, bytes_read);
 
           vector<string> parsed = resp_parser(buffer);
+          if (parsed.empty())
+            continue;
 
           string response = handle_command(parsed, poll_fds[i].fd);
 

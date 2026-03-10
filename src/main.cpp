@@ -129,6 +129,8 @@ int masterPort = 0;
 string masterReplId = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
 long long masterReplOffset = 0;
 
+string masterBuffer;
+
 // three steps of replications
 // PING
 // PEPLCONF -- listning port,capa psync2
@@ -1532,63 +1534,64 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
       {
         char buffer[4096];
 
-        int bytes = recv(master_fd, buffer, sizeof(buffer) - 1, 0);
+        int bytes = recv(master_fd, buffer, sizeof(buffer), 0);
         if (bytes <= 0)
           continue;
 
-        int pos = 0;
+        masterBuffer.append(buffer, bytes);
 
-        while (pos < bytes)
+        while (true)
         {
-          if (buffer[pos] != '*')
+          if (masterBuffer.empty() || masterBuffer[0] != '*')
             break;
 
-          int tmp = pos + 1;
+          size_t pos = 1;
           string numStr;
 
-          while (tmp < bytes && buffer[tmp] != '\r')
-            numStr += buffer[tmp++];
+          while (pos < masterBuffer.size() && masterBuffer[pos] != '\r')
+            numStr += masterBuffer[pos++];
 
-          if (tmp + 1 >= bytes)
+          if (pos + 1 >= masterBuffer.size())
             break;
 
           int num = stoi(numStr);
-          tmp += 2;
+          pos += 2;
 
           vector<string> parsed;
 
           for (int i = 0; i < num; i++)
           {
-            if (tmp >= bytes || buffer[tmp] != '$')
+            if (pos >= masterBuffer.size() || masterBuffer[pos] != '$')
               return 0;
 
-            tmp++;
+            pos++;
 
             string lenStr;
-            while (tmp < bytes && buffer[tmp] != '\r')
-              lenStr += buffer[tmp++];
+            while (pos < masterBuffer.size() && masterBuffer[pos] != '\r')
+              lenStr += masterBuffer[pos++];
 
-            if (tmp + 1 >= bytes)
-              break;
+            if (pos + 1 >= masterBuffer.size())
+              return 0;
 
             int len = stoi(lenStr);
-            tmp += 2;
+            pos += 2;
 
-            if (tmp + len + 2 > bytes)
-              break;
+            if (pos + len + 2 > masterBuffer.size())
+              return 0;
 
-            parsed.push_back(string(buffer + tmp, len));
+            parsed.push_back(masterBuffer.substr(pos, len));
 
-            tmp += len + 2;
+            pos += len + 2;
           }
 
           if (parsed.empty())
             break;
 
-          // Execute command locally but DO NOT send response
+          // Apply command locally
           handle_command(parsed, master_fd);
 
-          pos = tmp;
+          // Remove processed command from buffer
+          masterBuffer.erase(0, pos);
         }
       }
       else

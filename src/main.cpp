@@ -1423,28 +1423,36 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
 
       send_psync(master_fd);
       read_master_response(master_fd); // FULLRESYNC
-                                       // read_rdb_file(master_fd);        // skip the RDB
-      // ----- read RDB header -----
-      char buf[1024];
-      int n = recv(master_fd, buf, sizeof(buf), 0);
 
-      // skip "$<len>\r\n"
-      string header(buf, n);
+      // read_rdb_file(master_fd);        // skip the RDB
+      // ----- read RDB header -----
+      string header = "";
+      char buf[4096];
+
+      while (header.find("\r\n") == string::npos)
+      {
+        int n = recv(master_fd, buf, sizeof(buf), 0);
+        if (n <= 0)
+          break;
+        header.append(buf, n);
+      }
 
       size_t pos = header.find("\r\n");
-      if (pos != string::npos)
+      if (pos == string::npos)
+        return 0;
+
+      int rdb_len = stoi(header.substr(1, pos - 1));
+
+      int already = header.size() - (pos + 2);
+
+      int remaining = rdb_len - already;
+
+      while (remaining > 0)
       {
-        int rdb_len = stoi(header.substr(1, pos - 1));
-
-        int received = n - (pos + 2);
-
-        while (received < rdb_len)
-        {
-          int r = recv(master_fd, buf, sizeof(buf), 0);
-          if (r <= 0)
-            break;
-          received += r;
-        }
+        int r = recv(master_fd, buf, min((int)sizeof(buf), remaining), 0);
+        if (r <= 0)
+          break;
+        remaining -= r;
       }
 
       // add master connection to poll loop
@@ -1597,7 +1605,12 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
           if (!complete)
             break;
 
-          handle_command(parsed, master_fd);
+          cerr << "Replica executing: ";
+          for (auto &x : parsed)
+            cerr << x << " ";
+          cerr << endl;
+
+          handle_command(parsed, -1);
           masterBuffer.erase(0, pos);
         }
       }

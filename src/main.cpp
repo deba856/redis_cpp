@@ -1558,11 +1558,15 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
           pos += 2;
 
           vector<string> parsed;
+          bool complete = true;
 
           for (int i = 0; i < num; i++)
           {
             if (pos >= masterBuffer.size() || masterBuffer[pos] != '$')
+            {
+              complete = false;
               break;
+            }
 
             pos++;
 
@@ -1571,24 +1575,29 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
               lenStr += masterBuffer[pos++];
 
             if (pos + 1 >= masterBuffer.size())
+            {
+              complete = false;
               break;
+            }
 
             int len = stoi(lenStr);
             pos += 2;
 
             if (pos + len + 2 > masterBuffer.size())
+            {
+              complete = false;
               break;
+            }
 
             parsed.push_back(masterBuffer.substr(pos, len));
 
             pos += len + 2;
           }
 
-          if (parsed.empty())
+          if (!complete)
             break;
 
           handle_command(parsed, master_fd);
-
           masterBuffer.erase(0, pos);
         }
       }

@@ -1421,7 +1421,29 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
 
       send_psync(master_fd);
       read_master_response(master_fd); // FULLRESYNC
-      read_rdb_file(master_fd);        // skip the RDB
+                                       // read_rdb_file(master_fd);        // skip the RDB
+      // ----- read RDB header -----
+      char buf[1024];
+      int n = recv(master_fd, buf, sizeof(buf), 0);
+
+      // skip "$<len>\r\n"
+      string header(buf, n);
+
+      size_t pos = header.find("\r\n");
+      if (pos != string::npos)
+      {
+        int rdb_len = stoi(header.substr(1, pos - 1));
+
+        int received = n - (pos + 2);
+
+        while (received < rdb_len)
+        {
+          int r = recv(master_fd, buf, sizeof(buf), 0);
+          if (r <= 0)
+            break;
+          received += r;
+        }
+      }
 
       // add master connection to poll loop
       struct pollfd mp;
@@ -1514,45 +1536,54 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
         if (bytes <= 0)
           continue;
 
+        buffer[bytes] = '\0';
         vector<string> parsed = resp_parser(buffer);
 
-        string data(buffer, bytes);
+        // process only the first command
+        // but TCP can have multiple commands
+        //  if (!parsed.empty())
+        //  {
+        //    // execute command locally
+        //    handle_command(parsed, master_fd);
+
+        //   // DO NOT send response
+        // }
 
         int pos = 0;
-        //previously it only see the first command ignore all
-        
-        while (pos < data.size())
+
+        while (pos < bytes)
         {
-          vector<string> parsed = resp_parser((char *)data.c_str() + pos);
+          vector<string> parsed = resp_parser(buffer + pos);
 
           if (parsed.empty())
             break;
 
           handle_command(parsed, master_fd);
 
-          // move position forward
+          // move pos forward by computing RESP length
           int consumed = 0;
 
-          consumed += 1; // *
-          while (data[pos + consumed] != '\r')
+          consumed += 1; // '*'
+
+          while (buffer[pos + consumed] != '\r')
             consumed++;
           consumed += 2;
 
-          int argc = stoi(data.substr(pos + 1, consumed - 3));
+          int num = stoi(string(buffer + pos + 1, consumed - 3));
 
-          for (int i = 0; i < argc; i++)
+          for (int i = 0; i < num; i++)
           {
-            consumed += 1; // $
-            int len = 0;
-            int j = pos + consumed;
-            while (data[j] != '\r')
-            {
-              len = len * 10 + (data[j] - '0');
-              j++;
-            }
+            consumed++; // '$'
 
-            consumed += (j - (pos + consumed)) + 2;
-            consumed += len + 2;
+            int lenStart = pos + consumed;
+            while (buffer[pos + consumed] != '\r')
+              consumed++;
+
+            int len = stoi(string(buffer + lenStart, consumed - lenStart));
+            consumed += 2;
+
+            consumed += len;
+            consumed += 2;
           }
 
           pos += consumed;

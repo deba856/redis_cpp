@@ -1312,6 +1312,27 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     return "";
   }
+
+  // -------- WAIT --------
+  if (cmd == "WAIT")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    // int numreplicas = stoi(parsed[1]);
+    // long long timeout = stoll(parsed[2]);
+
+    // For this stage: if we have no replicas connected,
+    // we immediately return 0.
+    if (replicas.empty())
+    {
+      return ":0\r\n";
+    }
+
+    // (In later stages, we will implement the blocking and ACK tracking here)
+    // For now, if there happen to be replicas, we just return the count.
+    return ":" + to_string(replicas.size()) + "\r\n";
+  }
 }
 
 // once you got the masterport  then replica connect to server (create socket then connect and respond to PING")
@@ -1426,9 +1447,9 @@ void process_master_commands()
       // process propagated commands silently
       handle_command(parsed, master_fd);
     }
-    
-    //Increment the offset by 'pos' (the exact byte length of the command we just processed)
-    // This happens AFTER sending the GETACK response, strictly following the rules!
+
+    // Increment the offset by 'pos' (the exact byte length of the command we just processed)
+    //  This happens AFTER sending the GETACK response, strictly following the rules!
     masterReplOffset += pos;
 
     masterBuffer.erase(0, pos);

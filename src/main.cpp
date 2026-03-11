@@ -1335,6 +1335,7 @@ int connect_to_master()
   return sock;
 }
 
+// --------PROCESS_MASTER_COMMAND---------
 void process_master_commands()
 {
   while (true)
@@ -1409,8 +1410,14 @@ void process_master_commands()
 
       if (sub == "GETACK")
       {
-        string resp = "*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$1\r\n0\r\n";
-        // NOTE: Changed poll_fds[i].fd to master_fd here
+        //  Convert current offset to string
+        string offset_str = to_string(masterReplOffset);
+
+        // Build the dynamic RESP array with the actual offset
+        string resp = "*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$" +
+                      to_string(offset_str.size()) + "\r\n" +
+                      offset_str + "\r\n";
+
         send(master_fd, resp.c_str(), resp.size(), 0);
       }
     }
@@ -1419,6 +1426,11 @@ void process_master_commands()
       // process propagated commands silently
       handle_command(parsed, master_fd);
     }
+    
+    //Increment the offset by 'pos' (the exact byte length of the command we just processed)
+    // This happens AFTER sending the GETACK response, strictly following the rules!
+    masterReplOffset += pos;
+
     masterBuffer.erase(0, pos);
   }
 }
@@ -1510,7 +1522,6 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
       read_master_response(master_fd); // read +OK
 
       send_psync(master_fd);
-
 
       // 1. Read the +FULLRESYNC line byte-by-byte
       string resync_line = "";

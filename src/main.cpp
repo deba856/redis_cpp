@@ -131,6 +131,17 @@ long long masterReplOffset = 0;
 
 string masterBuffer;
 
+struct WaitBlockedClient
+{
+  int fd;
+  int numreplicas;
+  long long targetOffset;
+  long long expireTime;
+};
+
+vector<WaitBlockedClient> waitWaiters;
+unordered_map<int, long long> replica_offsets; // fd -> acked offset
+
 // three steps of replications
 // PING
 // PEPLCONF -- listning port,capa psync2
@@ -1291,12 +1302,6 @@ string handle_command(const vector<string> &parsed, int client_fd)
     return "$0\r\n\r\n";
   }
 
-  // -------- REPLCONF --------
-  if (cmd == "REPLCONF") // for server need to responds to this command when replicas send this command
-  {
-    return "+OK\r\n";
-  }
-
   // -------- PSYNC --------
   if (cmd == "PSYNC")
   {
@@ -1319,19 +1324,82 @@ string handle_command(const vector<string> &parsed, int client_fd)
     if (parsed.size() < 3)
       return "-ERR wrong number of arguments\r\n";
 
-    // int numreplicas = stoi(parsed[1]);
-    // long long timeout = stoll(parsed[2]);
+    int numreplicas = stoi(parsed[1]);
+    long long timeout = stoll(parsed[2]);
 
-    // For this stage: if we have no replicas connected,
-    // we immediately return 0.
     if (replicas.empty())
-    {
       return ":0\r\n";
+
+    // If no write commands have been sent yet, all replicas are considered up-to-date
+    if (masterReplOffset == 0)
+      return ":" + to_string(replicas.size()) + "\r\n";
+
+    int count = 0;
+    for (int r_fd : replicas)
+    {
+      if (replica_offsets[r_fd] >= masterReplOffset)
+        count++;
     }
 
-    // (In later stages, we will implement the blocking and ACK tracking here)
-    // For now, if there happen to be replicas, we just return the count.
-    return ":" + to_string(replicas.size()) + "\r\n";
+    // If enough replicas already acknowledged this offset, return immediately
+    if (count >= numreplicas)
+      return ":" + to_string(count) + "\r\n";
+
+    // Otherwise, broadcast GETACK to all replicas
+    string getack = "*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n";
+    for (int r_fd : replicas)
+    {
+      send(r_fd, getack.c_str(), getack.size(), 0);
+    }
+
+    long long expire = (timeout == 0) ? -1 : current_time_ms() + timeout;
+    waitWaiters.push_back({client_fd, numreplicas, masterReplOffset, expire});
+    mark_client_as_blocked(client_fd);
+
+    return ""; // Block client
+  }
+
+  // -------- REPLCONF --------
+  if (cmd == "REPLCONF")
+  {
+    if (parsed.size() >= 3)
+    {
+      string sub = parsed[1];
+      transform(sub.begin(), sub.end(), sub.begin(), ::toupper);
+
+      // Handle ACK received from a replica
+      if (sub == "ACK")
+      {
+        long long offset = stoll(parsed[2]);
+        replica_offsets[client_fd] = offset;
+
+        // Check if this unblocks any waiting clients
+        for (int i = 0; i < waitWaiters.size();)
+        {
+          auto &w = waitWaiters[i];
+          int c = 0;
+          for (int r_fd : replicas)
+          {
+            if (replica_offsets[r_fd] >= w.targetOffset)
+              c++;
+          }
+
+          if (c >= w.numreplicas)
+          {
+            string resp = ":" + to_string(c) + "\r\n";
+            send(w.fd, resp.c_str(), resp.size(), 0);
+            unblock_client(w.fd);
+            waitWaiters.erase(waitWaiters.begin() + i);
+          }
+          else
+          {
+            i++;
+          }
+        }
+        return ""; // Silently process ACKs, do not send +OK
+      }
+    }
+    return "+OK\r\n";
   }
 }
 
@@ -1649,6 +1717,32 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
       }
     }
 
+    // ---------- WAIT BLOCK TIMEOUT ----------
+    for (int i = 0; i < waitWaiters.size();)
+    {
+      auto &w = waitWaiters[i];
+
+      if (w.expireTime != -1 && now >= w.expireTime)
+      {
+        int c = 0;
+        for (int r_fd : replicas)
+        {
+          if (replica_offsets[r_fd] >= w.targetOffset)
+            c++;
+        }
+
+        string resp = ":" + to_string(c) + "\r\n";
+        send(w.fd, resp.c_str(), resp.size(), 0);
+
+        unblock_client(w.fd);
+        waitWaiters.erase(waitWaiters.begin() + i);
+      }
+      else
+      {
+        i++;
+      }
+    }
+
     // ---------- POLL ----------
     int ret = poll(poll_fds.data(), poll_fds.size(), 50);
     if (ret <= 0)
@@ -1711,53 +1805,53 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
 
           while (pos < bytes_read)
           {
-            vector<string> parsed = resp_parser(buffer + pos);
-
-            if (parsed.empty())
-              break;
-
-            string response = handle_command(parsed, poll_fds[i].fd);
-
-            if (!response.empty())
-              send(poll_fds[i].fd, response.c_str(), response.size(), 0);
-
-            // propagate write commands
-            string cmd = parsed[0];
-            transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
-
-            if (cmd == "SET")
-            {
-              for (int fd : replicas)
-              {
-                send(fd, raw.c_str(), raw.size(), 0);
-              }
-            }
-
+            // Extract the exact byte length of the current command
             int consumed = 0;
-
-            consumed += 1;
-
+            consumed += 1; // '*'
             while (buffer[pos + consumed] != '\r')
               consumed++;
-
-            consumed += 2;
+            consumed += 2; // \r\n
 
             int num = stoi(string(buffer + pos + 1, consumed - 3));
 
             for (int j = 0; j < num; j++)
             {
-              consumed++;
-
+              consumed++; // '$'
               int lenStart = pos + consumed;
-
               while (buffer[pos + consumed] != '\r')
                 consumed++;
-
               int len = stoi(string(buffer + lenStart, consumed - lenStart));
-
-              consumed += 2;
+              consumed += 2; // \r\n
               consumed += len;
-              consumed += 2;
+              consumed += 2; // \r\n
+            }
+
+            // Slice exactly this command from the buffer
+            string command_raw(buffer + pos, consumed);
+
+            vector<string> parsed = resp_parser(buffer + pos);
+            if (parsed.empty())
+              break;
+
+            string response = handle_command(parsed, poll_fds[i].fd);
+            if (!response.empty())
+              send(poll_fds[i].fd, response.c_str(), response.size(), 0);
+
+            // Propagate write commands safely
+            string cmd = parsed[0];
+            transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
+
+            if (cmd == "SET") // Add other write commands here later if needed
+            {
+              for (int fd : replicas)
+              {
+                send(fd, command_raw.c_str(), command_raw.size(), 0);
+              }
+              // Only the master increments its write offset
+              if (!isReplica)
+              {
+                masterReplOffset += command_raw.size();
+              }
             }
 
             pos += consumed;

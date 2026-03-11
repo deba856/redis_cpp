@@ -1335,6 +1335,94 @@ int connect_to_master()
   return sock;
 }
 
+void process_master_commands()
+{
+  while (true)
+  {
+    if (masterBuffer.empty() || masterBuffer[0] != '*')
+      break;
+
+    size_t pos = 1;
+    string numStr;
+
+    while (pos < masterBuffer.size() && masterBuffer[pos] != '\r')
+      numStr += masterBuffer[pos++];
+
+    if (pos + 1 >= masterBuffer.size())
+      break;
+
+    int num = stoi(numStr);
+    pos += 2;
+
+    vector<string> parsed;
+    bool complete = true;
+
+    for (int i = 0; i < num; i++)
+    {
+      if (pos >= masterBuffer.size() || masterBuffer[pos] != '$')
+      {
+        complete = false;
+        break;
+      }
+
+      pos++;
+
+      string lenStr;
+      while (pos < masterBuffer.size() && masterBuffer[pos] != '\r')
+        lenStr += masterBuffer[pos++];
+
+      if (pos + 1 >= masterBuffer.size())
+      {
+        complete = false;
+        break;
+      }
+
+      int len = stoi(lenStr);
+      pos += 2;
+
+      if (pos + len + 2 > masterBuffer.size())
+      {
+        complete = false;
+        break;
+      }
+
+      parsed.push_back(masterBuffer.substr(pos, len));
+      pos += len + 2;
+    }
+
+    if (!complete)
+      break;
+
+    cerr << "Replica executing: ";
+    for (auto &x : parsed)
+      cerr << x << " ";
+    cerr << endl;
+
+    // acknoweledgement that the replica is in sync with the master
+    string cmd = parsed[0];
+    transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
+
+    if (cmd == "REPLCONF" && parsed.size() >= 3)
+    {
+      string sub = parsed[1];
+      transform(sub.begin(), sub.end(), sub.begin(), ::toupper);
+
+      if (sub == "GETACK")
+      {
+        string resp = "*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$1\r\n0\r\n";
+        // NOTE: Changed poll_fds[i].fd to master_fd here
+        send(master_fd, resp.c_str(), resp.size(), 0);
+      }
+    }
+    else
+    {
+      // process propagated commands silently
+      handle_command(parsed, master_fd);
+    }
+    masterBuffer.erase(0, pos);
+  }
+}
+
 // ================= MAIN SERVER =================
 
 int main(int argc, char *argv[]) // for multiple servers in different prt
@@ -1422,45 +1510,53 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
       read_master_response(master_fd); // read +OK
 
       send_psync(master_fd);
-      read_master_response(master_fd); // FULLRESYNC
 
-      // read_rdb_file(master_fd);        // skip the RDB
-      // ----- read RDB header -----
-      string header = "";
-      char buf[4096];
 
-      while (header.find("\r\n") == string::npos)
+      // 1. Read the +FULLRESYNC line byte-by-byte
+      string resync_line = "";
+      char c;
+      while (recv(master_fd, &c, 1, 0) > 0)
       {
-        int n = recv(master_fd, buf, sizeof(buf), 0);
-        if (n <= 0)
+        resync_line += c;
+        if (resync_line.size() >= 2 && resync_line.substr(resync_line.size() - 2) == "\r\n")
           break;
-        header.append(buf, n);
       }
-      size_t pos = header.find("\r\n");
-      if (pos == string::npos)
-        return 0;
 
-      int rdb_len = stoi(header.substr(1, pos - 1));
-
-      int already = header.size() - (pos + 2);
-
-      // If we already received more than the RDB body, keep the extra bytes
-      if (already > rdb_len)
+      // 2. Read the RDB length line (e.g., "$88\r\n") byte-by-byte
+      string rdb_len_str = "";
+      while (recv(master_fd, &c, 1, 0) > 0)
       {
-        masterBuffer.append(header.substr(pos + 2 + rdb_len));
-        already = rdb_len;
+        rdb_len_str += c;
+        if (rdb_len_str.size() >= 2 && rdb_len_str.substr(rdb_len_str.size() - 2) == "\r\n")
+          break;
       }
 
-      int remaining = rdb_len - already;
+      // 3. Extract the length and read the EXACT RDB bytes
+      int rdb_len = stoi(rdb_len_str.substr(1, rdb_len_str.size() - 3));
+      int remaining = rdb_len;
+      char chunk[4096];
 
       while (remaining > 0)
       {
-        int r = recv(master_fd, buf, min((int)sizeof(buf), remaining), 0);
+        int bytes_to_read = min((int)sizeof(chunk), remaining);
+        int r = recv(master_fd, chunk, bytes_to_read, 0);
         if (r <= 0)
           break;
         remaining -= r;
       }
 
+      // 4. Read any trailing commands (like GETACK) sent immediately after the RDB
+      int extra;
+      do
+      {
+        extra = recv(master_fd, chunk, sizeof(chunk), MSG_DONTWAIT);
+        if (extra > 0)
+        {
+          masterBuffer.append(chunk, extra);
+        }
+      } while (extra > 0);
+
+      process_master_commands();
       // add master connection to poll loop
       struct pollfd mp;
       mp.fd = master_fd;
@@ -1554,90 +1650,8 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
 
         masterBuffer.append(buffer, bytes);
 
-        while (true)
-        {
-          if (masterBuffer.empty() || masterBuffer[0] != '*')
-            break;
-
-          size_t pos = 1;
-          string numStr;
-
-          while (pos < masterBuffer.size() && masterBuffer[pos] != '\r')
-            numStr += masterBuffer[pos++];
-
-          if (pos + 1 >= masterBuffer.size())
-            break;
-
-          int num = stoi(numStr);
-          pos += 2;
-
-          vector<string> parsed;
-          bool complete = true;
-
-          for (int i = 0; i < num; i++)
-          {
-            if (pos >= masterBuffer.size() || masterBuffer[pos] != '$')
-            {
-              complete = false;
-              break;
-            }
-
-            pos++;
-
-            string lenStr;
-            while (pos < masterBuffer.size() && masterBuffer[pos] != '\r')
-              lenStr += masterBuffer[pos++];
-
-            if (pos + 1 >= masterBuffer.size())
-            {
-              complete = false;
-              break;
-            }
-
-            int len = stoi(lenStr);
-            pos += 2;
-
-            if (pos + len + 2 > masterBuffer.size())
-            {
-              complete = false;
-              break;
-            }
-
-            parsed.push_back(masterBuffer.substr(pos, len));
-
-            pos += len + 2;
-          }
-
-          if (!complete)
-            break;
-
-          cerr << "Replica executing: ";
-          for (auto &x : parsed)
-            cerr << x << " ";
-          cerr << endl;
-
-          // acknoweledgement that the replica is in sync with the master
-          string cmd = parsed[0];
-          transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
-
-          if (cmd == "REPLCONF" && parsed.size() >= 3)
-          {
-            string sub = parsed[1];
-            transform(sub.begin(), sub.end(), sub.begin(), ::toupper);
-
-            if (sub == "GETACK")
-            {
-              string resp = "*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$1\r\n0\r\n";
-              send(poll_fds[i].fd, resp.c_str(), resp.size(), 0);
-            }
-          }
-          else
-          {
-            // process propagated commands silently
-            handle_command(parsed, master_fd);
-          }
-          masterBuffer.erase(0, pos);
-        }
+        // ---> REPLACE THE ENTIRE inline while(true) LOOP WITH THIS <---
+        process_master_commands();
       }
       else
       {

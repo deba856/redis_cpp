@@ -1776,7 +1776,6 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
 
         masterBuffer.append(buffer, bytes);
 
-        // ---> REPLACE THE ENTIRE inline while(true) LOOP WITH THIS <---
         process_master_commands();
       }
       else

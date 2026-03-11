@@ -1436,7 +1436,6 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
           break;
         header.append(buf, n);
       }
-
       size_t pos = header.find("\r\n");
       if (pos == string::npos)
         return 0;
@@ -1444,6 +1443,13 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
       int rdb_len = stoi(header.substr(1, pos - 1));
 
       int already = header.size() - (pos + 2);
+
+      // If we already received more than the RDB body, keep the extra bytes
+      if (already > rdb_len)
+      {
+        masterBuffer.append(header.substr(pos + 2 + rdb_len));
+        already = rdb_len;
+      }
 
       int remaining = rdb_len - already;
 
@@ -1610,7 +1616,26 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
             cerr << x << " ";
           cerr << endl;
 
-          handle_command(parsed, -1);
+          // acknoweledgement that the replica is in sync with the master
+          string cmd = parsed[0];
+          transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
+
+          if (cmd == "REPLCONF" && parsed.size() >= 3)
+          {
+            string sub = parsed[1];
+            transform(sub.begin(), sub.end(), sub.begin(), ::toupper);
+
+            if (sub == "GETACK")
+            {
+              string resp = "*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$1\r\n0\r\n";
+              send(poll_fds[i].fd, resp.c_str(), resp.size(), 0);
+            }
+          }
+          else
+          {
+            // process propagated commands silently
+            handle_command(parsed, master_fd);
+          }
           masterBuffer.erase(0, pos);
         }
       }

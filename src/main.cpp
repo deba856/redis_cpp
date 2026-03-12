@@ -121,6 +121,10 @@ vector<XReadBlockedClient> xreadWaiters;
 unordered_map<int, bool> inTransaction;
 unordered_map<int, vector<vector<string>>> transactionQueue;
 
+// ================= RDB CONFIG =================
+string config_dir = "";
+string config_dbfilename = "";
+
 // for replication INFO
 bool isReplica = false;
 string masterHost = "";
@@ -1401,6 +1405,38 @@ string handle_command(const vector<string> &parsed, int client_fd)
     }
     return "+OK\r\n";
   }
+
+  // -------- CONFIG --------
+  if (cmd == "CONFIG")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string subcmd = parsed[1];
+    transform(subcmd.begin(), subcmd.end(), subcmd.begin(), ::toupper);
+
+    if (subcmd == "GET")
+    {
+      string param = parsed[2]; // e.g., "dir" or "dbfilename"
+      string val = "";
+
+      if (param == "dir")
+      {
+        val = config_dir;
+      }
+      else if (param == "dbfilename")
+      {
+        val = config_dbfilename;
+      }
+
+      // Build a RESP array with 2 elements: the parameter name and its value
+      string resp = "*2\r\n";
+      resp += "$" + to_string(param.size()) + "\r\n" + param + "\r\n";
+      resp += "$" + to_string(val.size()) + "\r\n" + val + "\r\n";
+
+      return resp;
+    }
+  }
 }
 
 // once you got the masterport  then replica connect to server (create socket then connect and respond to PING")
@@ -1556,6 +1592,16 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
 
       isReplica = true;
 
+      i++;
+    }
+    else if (arg == "--dir" && i + 1 < argc)
+    {
+      config_dir = argv[i + 1];
+      i++;
+    }
+    else if (arg == "--dbfilename" && i + 1 < argc)
+    {
+      config_dbfilename = argv[i + 1];
       i++;
     }
   }

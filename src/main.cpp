@@ -16,6 +16,7 @@
 #include <unordered_set>
 #include <cmath>
 #include <climits> //for LLONG_MAX
+# include <fstream>
 // #include <openssl/bio.h>
 // #include <openssl/evp.h>
 // #include <openssl/buffer.h>
@@ -1437,6 +1438,40 @@ string handle_command(const vector<string> &parsed, int client_fd)
       return resp;
     }
   }
+
+  // -------- KEYS --------
+  if (cmd == "KEYS")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    string pattern = parsed[1];
+
+    if (pattern == "*")
+    {
+      vector<string> valid_keys;
+      long long now = current_time_ms();
+
+      // Collect all keys that haven't expired
+      for (auto const &[key, entry] : gStorage)
+      {
+        if (entry.expiry == -1 || now <= entry.expiry)
+        {
+          valid_keys.push_back(key);
+        }
+      }
+
+      // Build the RESP array response
+      string response = "*" + to_string(valid_keys.size()) + "\r\n";
+      for (const string &k : valid_keys)
+      {
+        response += "$" + to_string(k.size()) + "\r\n" + k + "\r\n";
+      }
+
+      return response;
+    }
+    return "*0\r\n";
+  }
 }
 
 // once you got the masterport  then replica connect to server (create socket then connect and respond to PING")
@@ -1560,6 +1595,142 @@ void process_master_commands()
   }
 }
 
+// ================= RDB PARSER =================
+
+uint8_t read_byte(ifstream &f)
+{
+  char c;
+  f.read(&c, 1);
+  return (uint8_t)c;
+}
+
+pair<int, bool> parse_length(ifstream &f)
+{
+  uint8_t byte = read_byte(f);
+  int type = (byte & 0xC0) >> 6; // Get the first two bits
+
+  if (type == 0) // 00: The next 6 bits represent the length
+  {
+    return {byte & 0x3F, false};
+  }
+  else if (type == 1) // 01: Read one more byte. 14 bits represent length
+  {
+    uint8_t next = read_byte(f);
+    return {((byte & 0x3F) << 8) | next, false};
+  }
+  else if (type == 2) // 10: Discard 6 bits, read next 4 bytes as big-endian
+  {
+    uint32_t len = ((uint32_t)read_byte(f) << 24) |
+                   ((uint32_t)read_byte(f) << 16) |
+                   ((uint32_t)read_byte(f) << 8) |
+                   (uint32_t)read_byte(f);
+    return {len, false};
+  }
+  else // 11: Special string encoding
+  {
+    return {byte & 0x3F, true};
+  }
+}
+
+string parse_string(ifstream &f)
+{
+  auto [len, is_special] = parse_length(f);
+
+  if (is_special)
+  {
+    if (len == 0) // 8-bit integer
+    {
+      int8_t val;
+      f.read((char *)&val, 1);
+      return to_string(val);
+    }
+    else if (len == 1) // 16-bit integer (little endian)
+    {
+      int16_t val;
+      f.read((char *)&val, 2);
+      return to_string(val);
+    }
+    else if (len == 2) // 32-bit integer (little endian)
+    {
+      int32_t val;
+      f.read((char *)&val, 4);
+      return to_string(val);
+    }
+  }
+
+  // Normal string
+  string s(len, '\0');
+  f.read(&s[0], len);
+  return s;
+}
+
+void load_rdb_file()
+{
+  if (config_dir.empty() || config_dbfilename.empty())
+    return;
+
+  string path = config_dir + "/" + config_dbfilename;
+  ifstream f(path, ios::binary);
+
+  if (!f.is_open())
+    return; // File doesn't exist yet, start empty
+
+  // Skip the 9-byte "REDIS0011" header
+  f.seekg(9);
+
+  while (f.peek() != EOF)
+  {
+    uint8_t op = read_byte(f);
+
+    if (op == 0xFF) // End of file
+      break;
+
+    if (op == 0xFA) // Metadata subsection
+    {
+      parse_string(f); // key
+      parse_string(f); // val
+    }
+    else if (op == 0xFE) // Database subsection
+    {
+      parse_length(f); // db index
+    }
+    else if (op == 0xFB) // Hash table sizes
+    {
+      parse_length(f); // total keys
+      parse_length(f); // keys with expiry
+    }
+    else // It's a key-value pair!
+    {
+      long long expiry = -1;
+
+      if (op == 0xFC) // Timestamp in ms
+      {
+        uint64_t ms;
+        f.read((char *)&ms, 8);
+        expiry = ms;
+        op = read_byte(f); // Read the value type byte that follows
+      }
+      else if (op == 0xFD) // Timestamp in seconds
+      {
+        uint32_t s;
+        f.read((char *)&s, 4);
+        expiry = (long long)s * 1000;
+        op = read_byte(f); // Read the value type byte that follows
+      }
+
+      // 'op' is now the value type (0 = string)
+      string key = parse_string(f);
+      string val = parse_string(f);
+
+      Entry e;
+      e.type = ValueType::STRING;
+      e.strValue = val;
+      e.expiry = expiry;
+      gStorage[key] = e;
+    }
+  }
+}
+
 // ================= MAIN SERVER =================
 
 int main(int argc, char *argv[]) // for multiple servers in different prt
@@ -1605,6 +1776,8 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
       i++;
     }
   }
+
+  load_rdb_file();
 
   int server_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_fd < 0)

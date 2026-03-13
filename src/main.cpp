@@ -1862,6 +1862,55 @@ string handle_command(const vector<string> &parsed, int client_fd)
     //  Return as a RESP bulk string
     return "$" + to_string(score_str.size()) + "\r\n" + score_str + "\r\n";
   }
+
+  // -------- ZREM --------
+  if (cmd == "ZREM")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    auto it = gStorage.find(key);
+
+    //If key doesn't exist, 0 members were removed
+    if (it == gStorage.end())
+    {
+      return ":0\r\n";
+    }
+
+    Entry &entry = it->second;
+
+    //Type safety check
+    if (entry.type != ValueType::ZSET)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    int removed = 0;
+
+    //Loop through all provided members and remove them
+    for (int i = 2; i < parsed.size(); i++)
+    {
+      string member = parsed[i];
+
+      // Check if the member actually exists in our ZSET
+      auto mem_it = entry.zsetMemberMap.find(member);
+      if (mem_it != entry.zsetMemberMap.end())
+      {
+        double score = mem_it->second;
+
+        // Remove from the sorted set (O(log N))
+        entry.zsetScoreMap.erase({score, member});
+
+        // Remove from the hash map (O(1))
+        entry.zsetMemberMap.erase(mem_it);
+
+        removed++;
+      }
+    }
+
+    //Return the total number of removed elements as a RESP integer
+    return ":" + to_string(removed) + "\r\n";
+  }
 }
 
 // once you got the masterport  then replica connect to server (create socket then connect and respond to PING")

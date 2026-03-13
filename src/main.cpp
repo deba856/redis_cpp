@@ -18,6 +18,8 @@
 #include <cmath>
 #include <climits> //for LLONG_MAX
 #include <fstream>
+#include <sstream>
+#include <iomanip>
 // #include <openssl/bio.h>
 // #include <openssl/evp.h>
 // #include <openssl/buffer.h>
@@ -1830,7 +1832,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     auto it = gStorage.find(key);
 
-    //If key doesn't exist, return Null Bulk String
+    // If key doesn't exist, return Null Bulk String
     if (it == gStorage.end())
     {
       return "$-1\r\n";
@@ -1838,29 +1840,26 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     Entry &entry = it->second;
 
-    //Type safety check
+    // Type safety check
     if (entry.type != ValueType::ZSET)
       return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 
-    //If member doesn't exist, return Null Bulk String
+    // If member doesn't exist, return Null Bulk String
     if (entry.zsetMemberMap.find(member) == entry.zsetMemberMap.end())
     {
       return "$-1\r\n";
     }
 
-    //Get the score
+    // Get the score
     double score = entry.zsetMemberMap[member];
 
-    //Format the double to remove trailing zeros (e.g., 30.100000 -> 30.1)
-    string score_str = to_string(score);
-    score_str.erase(score_str.find_last_not_of('0') + 1, string::npos);
+    // Format the double with maximum 64-bit precision (17 digits)
+    // ostringstream automatically drops useless trailing zeros!
+    ostringstream oss;
+    oss << setprecision(17) << score;
+    string score_str = oss.str();
 
-    // If we erased all decimals and hit the decimal point, remove that too (e.g., 100. -> 100)
-    if (score_str.back() == '.')
-    {
-      score_str.pop_back();
-    }
-    //Return as a RESP bulk string
+    //  Return as a RESP bulk string
     return "$" + to_string(score_str.size()) + "\r\n" + score_str + "\r\n";
   }
 }

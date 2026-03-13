@@ -308,7 +308,28 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
   // -------- PING --------
   if (cmd == "PING")
+  {
+    // Check if the client is in Subscribed Mode
+    bool is_subscribed = client_subscriptions.count(client_fd) > 0 && !client_subscriptions[client_fd].empty();
+
+    if (is_subscribed)
+    {
+      // If the tester sends an argument with PING (e.g., PING "hello")
+      if (parsed.size() > 1)
+      {
+        string msg = parsed[1];
+        return "*2\r\n$4\r\npong\r\n$" + to_string(msg.size()) + "\r\n" + msg + "\r\n";
+      }
+      // If no argument is provided, return empty bulk string
+      else
+      {
+        return "*2\r\n$4\r\npong\r\n$0\r\n\r\n";
+      }
+    }
+
+    // Normal mode response
     return "+PONG\r\n";
+  }
 
   // -------- ECHO --------
   if (cmd == "ECHO")

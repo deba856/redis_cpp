@@ -1541,6 +1541,31 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     return response;
   }
+
+  // -------- PUBLISH --------
+  if (cmd == "PUBLISH")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string channel = parsed[1];
+    string message = parsed[2]; // We'll use this in the next stage!
+
+    int count = 0;
+
+    // Iterate through all connected clients and their subscription sets
+    for (auto const &[fd, channels] : client_subscriptions)
+    {
+      // If this client's set contains the target channel, increment our count
+      if (channels.count(channel) > 0)
+      {
+        count++;
+      }
+    }
+
+    // Return the count as a RESP integer
+    return ":" + to_string(count) + "\r\n";
+  }
 }
 
 // once you got the masterport  then replica connect to server (create socket then connect and respond to PING")

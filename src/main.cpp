@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <deque>
+#include <set>
 #include <unordered_set>
 #include <cmath>
 #include <climits> //for LLONG_MAX
@@ -64,7 +65,8 @@ enum class ValueType
 {
   STRING,
   LIST,
-  STREAM
+  STREAM,
+  ZSET // <-- ZSET
 };
 
 struct StreamEntry
@@ -81,6 +83,11 @@ struct Entry
   string strValue;
   deque<string> listValue; // for lpush,rpush,lpop,rpop
   vector<StreamEntry> streamValue;
+
+  // ---> NEW: ZSET Storage <---
+  set<pair<double, string>> zsetScoreMap;      // Sorts automatically by score, then member name O(logn)
+  unordered_map<string, double> zsetMemberMap; // Fast O(1) lookups by member name
+
   long long expiry = -1; // epoch milliseconds
 };
 
@@ -1603,6 +1610,74 @@ string handle_command(const vector<string> &parsed, int client_fd)
     }
 
     return response;
+  }
+
+  // -------- ZADD --------
+  if (cmd == "ZADD")
+  {
+    if (parsed.size() < 4)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    // Create the ZSET if it doesn't exist
+    auto it = gStorage.find(key);
+    if (it == gStorage.end())
+    {
+      Entry e;
+      e.type = ValueType::ZSET;
+      gStorage[key] = e;
+      it = gStorage.find(key);
+    }
+    else if (it->second.type != ValueType::ZSET)
+    {
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    }
+
+    Entry &entry = it->second;
+    int added = 0;
+
+    // Loop through all score/member pairs
+    for (int i = 2; i < parsed.size(); i += 2)
+    {
+      if (i + 1 >= parsed.size())
+        break; // Safety bounds check
+
+      double score;
+      try
+      {
+        score = stod(parsed[i]); // Parse the float/double
+      }
+      catch (...)
+      {
+        return "-ERR value is not a valid float\r\n";
+      }
+      string member = parsed[i + 1];
+
+      //heck if the member already exists
+      if (entry.zsetMemberMap.count(member))
+      {
+        double old_score = entry.zsetMemberMap[member];
+        // If the score changed, update both our map and our sorted set
+        if (old_score != score)
+        {
+          entry.zsetScoreMap.erase({old_score, member});
+          entry.zsetScoreMap.insert({score, member});
+          entry.zsetMemberMap[member] = score;
+        }
+        // Notice we DO NOT increment 'added' if the member already existed
+      }
+      else
+      {
+        // New member! Insert into both structures and increment count
+        entry.zsetScoreMap.insert({score, member});
+        entry.zsetMemberMap[member] = score;
+        added++;
+      }
+    }
+
+    // Return the number of newly added elements as a RESP integer
+    return ":" + to_string(added) + "\r\n";
   }
 }
 

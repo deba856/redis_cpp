@@ -1790,6 +1790,34 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     return response;
   }
+
+  // -------- ZCARD --------
+  if (cmd == "ZCARD")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    auto it = gStorage.find(key);
+
+    // If key doesn't exist, cardinality is 0
+    if (it == gStorage.end())
+    {
+      return ":0\r\n";
+    }
+
+    Entry &entry = it->second;
+
+    // Type safety check
+    if (entry.type != ValueType::ZSET)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    // Get the size and return as a RESP integer
+    int size = entry.zsetMemberMap.size();
+    
+    return ":" + to_string(size) + "\r\n";
+  }
 }
 
 // once you got the masterport  then replica connect to server (create socket then connect and respond to PING")

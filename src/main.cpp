@@ -1553,6 +1553,12 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     int count = 0;
 
+    // Pre-calculate the RESP array we need to send to all subscribers
+    string delivery_msg = "*3\r\n";
+    delivery_msg += "$7\r\nmessage\r\n";
+    delivery_msg += "$" + to_string(channel.size()) + "\r\n" + channel + "\r\n";
+    delivery_msg += "$" + to_string(message.size()) + "\r\n" + message + "\r\n";
+
     // Iterate through all connected clients and their subscription sets
     for (auto const &[fd, channels] : client_subscriptions)
     {
@@ -1560,6 +1566,8 @@ string handle_command(const vector<string> &parsed, int client_fd)
       if (channels.count(channel) > 0)
       {
         count++;
+        // Deliver the message directly to the subscribed client's socket
+        send(fd, delivery_msg.c_str(), delivery_msg.size(), 0);
       }
     }
 

@@ -1721,6 +1721,59 @@ string handle_command(const vector<string> &parsed, int client_fd)
     // Return the rank as a RESP integer
     return ":" + to_string(rank) + "\r\n";
   }
+
+  // -------- ZRANGE --------
+  if (cmd == "ZRANGE")
+  {
+    if (parsed.size() < 4)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    int start = stoi(parsed[2]);
+    int stop = stoi(parsed[3]);
+
+    auto it = gStorage.find(key);
+
+    //If key doesn't exist, return empty array
+    if (it == gStorage.end())
+    {
+      return "*0\r\n";
+    }
+
+    Entry &entry = it->second;
+
+    if (entry.type != ValueType::ZSET)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    int n = entry.zsetScoreMap.size();
+
+    //  Apply Boundary Rules
+    if (start >= n)
+      return "*0\r\n";
+    if (stop >= n)
+      stop = n - 1;
+    if (start > stop)
+      return "*0\r\n";
+
+    //  Jump to the start index
+    auto set_it = entry.zsetScoreMap.begin();
+    advance(set_it, start);
+
+    //  Calculate how many elements we need to read
+    int count = stop - start + 1;
+
+    //  Build the RESP array
+    string response = "*" + to_string(count) + "\r\n";
+
+    for (int i = 0; i < count; i++)
+    {
+      string member = set_it->second; // .second is the member string
+      response += "$" + to_string(member.size()) + "\r\n" + member + "\r\n";
+      set_it++; // Move to the next element
+    }
+
+    return response;
+  }
 }
 
 // once you got the masterport  then replica connect to server (create socket then connect and respond to PING")

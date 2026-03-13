@@ -13,9 +13,13 @@
 #include <algorithm>
 #include <chrono>
 #include <deque>
+#include <set>
 #include <unordered_set>
 #include <cmath>
 #include <climits> //for LLONG_MAX
+#include <fstream>
+#include <sstream>
+#include <iomanip>
 // #include <openssl/bio.h>
 // #include <openssl/evp.h>
 // #include <openssl/buffer.h>
@@ -55,12 +59,16 @@ string empty_rdb =
 vector<int> replicas;
 int master_fd = -1; // global master socket connectuion
 
+// ================= PUB/SUB STATE =================
+unordered_map<int, unordered_set<string>> client_subscriptions; // we use unordered_set because we donot want to subscribe the same channel twice for the same client
+
 // ================= STORAGE =================
 enum class ValueType
 {
   STRING,
   LIST,
-  STREAM
+  STREAM,
+  ZSET // <-- ZSET
 };
 
 struct StreamEntry
@@ -77,6 +85,11 @@ struct Entry
   string strValue;
   deque<string> listValue; // for lpush,rpush,lpop,rpop
   vector<StreamEntry> streamValue;
+
+  // ---> NEW: ZSET Storage <---
+  set<pair<double, string>> zsetScoreMap;      // Sorts automatically by score, then member name O(logn)
+  unordered_map<string, double> zsetMemberMap; // Fast O(1) lookups by member name
+
   long long expiry = -1; // epoch milliseconds
 };
 
@@ -120,6 +133,10 @@ vector<XReadBlockedClient> xreadWaiters;
 // we will keep track of the transaction...
 unordered_map<int, bool> inTransaction;
 unordered_map<int, vector<vector<string>>> transactionQueue;
+
+// ================= RDB CONFIG =================
+string config_dir = "";
+string config_dbfilename = "";
 
 // for replication INFO
 bool isReplica = false;
@@ -275,6 +292,22 @@ string handle_command(const vector<string> &parsed, int client_fd)
   string cmd = parsed[0];
   transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
 
+  // If this client has active subscriptions, they are in Subscribed Mode
+  if (client_subscriptions.count(client_fd) > 0 && !client_subscriptions[client_fd].empty())
+  {
+    // Check if the command is in the whitelist
+    if (cmd != "SUBSCRIBE" && cmd != "UNSUBSCRIBE" &&
+        cmd != "PSUBSCRIBE" && cmd != "PUNSUBSCRIBE" &&
+        cmd != "PING" && cmd != "QUIT" && cmd != "RESET")
+    {
+      // Convert the command to lowercase for the error message
+      string cmd_lower = parsed[0];
+      transform(cmd_lower.begin(), cmd_lower.end(), cmd_lower.begin(), ::tolower);
+
+      return "-ERR Can't execute '" + cmd_lower + "': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context\r\n";
+    }
+  }
+
   // If inside MULTI → queue commands
   if (inTransaction[client_fd] && cmd != "EXEC" && cmd != "MULTI" && cmd != "DISCARD")
   {
@@ -284,7 +317,28 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
   // -------- PING --------
   if (cmd == "PING")
+  {
+    // Check if the client is in Subscribed Mode
+    bool is_subscribed = client_subscriptions.count(client_fd) > 0 && !client_subscriptions[client_fd].empty();
+
+    if (is_subscribed)
+    {
+      // If the tester sends an argument with PING (e.g., PING "hello")
+      if (parsed.size() > 1)
+      {
+        string msg = parsed[1];
+        return "*2\r\n$4\r\npong\r\n$" + to_string(msg.size()) + "\r\n" + msg + "\r\n";
+      }
+      // If no argument is provided, return empty bulk string
+      else
+      {
+        return "*2\r\n$4\r\npong\r\n$0\r\n\r\n";
+      }
+    }
+
+    // Normal mode response
     return "+PONG\r\n";
+  }
 
   // -------- ECHO --------
   if (cmd == "ECHO")
@@ -1401,6 +1455,462 @@ string handle_command(const vector<string> &parsed, int client_fd)
     }
     return "+OK\r\n";
   }
+
+  // -------- CONFIG --------
+  if (cmd == "CONFIG")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string subcmd = parsed[1];
+    transform(subcmd.begin(), subcmd.end(), subcmd.begin(), ::toupper);
+
+    if (subcmd == "GET")
+    {
+      string param = parsed[2]; // e.g., "dir" or "dbfilename"
+      string val = "";
+
+      if (param == "dir")
+      {
+        val = config_dir;
+      }
+      else if (param == "dbfilename")
+      {
+        val = config_dbfilename;
+      }
+
+      // Build a RESP array with 2 elements: the parameter name and its value
+      string resp = "*2\r\n";
+      resp += "$" + to_string(param.size()) + "\r\n" + param + "\r\n";
+      resp += "$" + to_string(val.size()) + "\r\n" + val + "\r\n";
+
+      return resp;
+    }
+  }
+
+  // -------- KEYS --------
+  if (cmd == "KEYS")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    string pattern = parsed[1];
+
+    if (pattern == "*")
+    {
+      vector<string> valid_keys;
+      long long now = current_time_ms();
+
+      // Collect all keys that haven't expired
+      for (auto const &[key, entry] : gStorage)
+      {
+        if (entry.expiry == -1 || now <= entry.expiry)
+        {
+          valid_keys.push_back(key);
+        }
+      }
+
+      // Build the RESP array response
+      string response = "*" + to_string(valid_keys.size()) + "\r\n";
+      for (const string &k : valid_keys)
+      {
+        response += "$" + to_string(k.size()) + "\r\n" + k + "\r\n";
+      }
+
+      return response;
+    }
+    return "*0\r\n";
+  }
+
+  // -------- SUBSCRIBE --------
+  if (cmd == "SUBSCRIBE")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    string response = "";
+
+    // A client can subscribe to multiple channels in one command
+    for (int i = 1; i < parsed.size(); i++)
+    {
+      string channel = parsed[i];
+
+      // Add the channel to this specific client's subscription set
+      client_subscriptions[client_fd].insert(channel);
+
+      // Get the total number of channels this client is currently subscribed to
+      int count = client_subscriptions[client_fd].size();
+
+      // Build the RESP array: ["subscribe", channel_name, total_subscriptions]
+      response += "*3\r\n";
+      response += "$9\r\nsubscribe\r\n";
+      response += "$" + to_string(channel.size()) + "\r\n" + channel + "\r\n";
+      response += ":" + to_string(count) + "\r\n";
+    }
+
+    return response;
+  }
+
+  // -------- PUBLISH --------
+  if (cmd == "PUBLISH")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string channel = parsed[1];
+    string message = parsed[2]; // We'll use this in the next stage!
+
+    int count = 0;
+
+    // Pre-calculate the RESP array we need to send to all subscribers
+    string delivery_msg = "*3\r\n";
+    delivery_msg += "$7\r\nmessage\r\n";
+    delivery_msg += "$" + to_string(channel.size()) + "\r\n" + channel + "\r\n";
+    delivery_msg += "$" + to_string(message.size()) + "\r\n" + message + "\r\n";
+
+    // Iterate through all connected clients and their subscription sets
+    for (auto const &[fd, channels] : client_subscriptions)
+    {
+      // If this client's set contains the target channel, increment our count
+      if (channels.count(channel) > 0)
+      {
+        count++;
+        // Deliver the message directly to the subscribed client's socket
+        send(fd, delivery_msg.c_str(), delivery_msg.size(), 0);
+      }
+    }
+
+    // Return the count as a RESP integer
+    return ":" + to_string(count) + "\r\n";
+  }
+
+  // -------- UNSUBSCRIBE --------
+  if (cmd == "UNSUBSCRIBE")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    string response = "";
+
+    // A client can unsubscribe from multiple channels in one command
+    for (int i = 1; i < parsed.size(); i++)
+    {
+      string channel = parsed[i];
+
+      // Remove the channel from this specific client's subscription set
+      // (If it doesn't exist, erase() safely does nothing)
+      client_subscriptions[client_fd].erase(channel);
+
+      // Get the updated number of channels this client is subscribed to
+      int count = client_subscriptions[client_fd].size();
+
+      // Build the RESP array: ["unsubscribe", channel_name, remaining_subscriptions]
+      response += "*3\r\n";
+      response += "$11\r\nunsubscribe\r\n";
+      response += "$" + to_string(channel.size()) + "\r\n" + channel + "\r\n";
+      response += ":" + to_string(count) + "\r\n";
+    }
+
+    return response;
+  }
+
+  // -------- ZADD --------
+  if (cmd == "ZADD")
+  {
+    if (parsed.size() < 4)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    // Create the ZSET if it doesn't exist
+    auto it = gStorage.find(key);
+    if (it == gStorage.end())
+    {
+      Entry e;
+      e.type = ValueType::ZSET;
+      gStorage[key] = e;
+      it = gStorage.find(key);
+    }
+    else if (it->second.type != ValueType::ZSET)
+    {
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    }
+
+    Entry &entry = it->second;
+    int added = 0;
+
+    // Loop through all score/member pairs
+    for (int i = 2; i < parsed.size(); i += 2)
+    {
+      if (i + 1 >= parsed.size())
+        break; // Safety bounds check
+
+      double score;
+      try
+      {
+        score = stod(parsed[i]); // Parse the float/double
+      }
+      catch (...)
+      {
+        return "-ERR value is not a valid float\r\n";
+      }
+      string member = parsed[i + 1];
+
+      // heck if the member already exists
+      if (entry.zsetMemberMap.count(member))
+      {
+        double old_score = entry.zsetMemberMap[member];
+        // If the score changed, update both our map and our sorted set
+        if (old_score != score)
+        {
+          entry.zsetScoreMap.erase({old_score, member});
+          entry.zsetScoreMap.insert({score, member});
+          entry.zsetMemberMap[member] = score;
+        }
+        // Notice we DO NOT increment 'added' if the member already existed
+      }
+      else
+      {
+        // New member! Insert into both structures and increment count
+        entry.zsetScoreMap.insert({score, member});
+        entry.zsetMemberMap[member] = score;
+        added++;
+      }
+    }
+
+    // Return the number of newly added elements as a RESP integer
+    return ":" + to_string(added) + "\r\n";
+  }
+
+  // -------- ZRANK --------
+  if (cmd == "ZRANK")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    string member = parsed[2];
+
+    auto it = gStorage.find(key);
+
+    //  If key doesn't exist, return Null Bulk String
+    if (it == gStorage.end())
+    {
+      return "$-1\r\n";
+    }
+
+    Entry &entry = it->second;
+
+    // Type safety check
+    if (entry.type != ValueType::ZSET)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    // If the member doesn't exist in the set, return Null Bulk String
+    if (entry.zsetMemberMap.find(member) == entry.zsetMemberMap.end())
+    {
+      return "$-1\r\n";
+    }
+
+    //  Member exists! Grab its exact score
+    double score = entry.zsetMemberMap[member];
+
+    //  Find where this {score, member} pair sits in our perfectly sorted set
+    auto set_it = entry.zsetScoreMap.find({score, member});
+
+    //  Calculate the 0-based index (rank) by measuring the distance from the start
+    int rank = distance(entry.zsetScoreMap.begin(), set_it);
+
+    // Return the rank as a RESP integer
+    return ":" + to_string(rank) + "\r\n";
+  }
+
+  // -------- ZRANGE --------
+  if (cmd == "ZRANGE")
+  {
+    if (parsed.size() < 4)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    int start = stoi(parsed[2]);
+    int stop = stoi(parsed[3]);
+
+    auto it = gStorage.find(key);
+
+    // If key doesn't exist, return empty array
+    if (it == gStorage.end())
+    {
+      return "*0\r\n";
+    }
+
+    Entry &entry = it->second;
+
+    if (entry.type != ValueType::ZSET)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    int n = entry.zsetScoreMap.size();
+
+    // Safety check for empty set
+    if (n == 0)
+      return "*0\r\n";
+
+    // Handle negative indices
+    if (start < 0)
+      start = n + start;
+    if (stop < 0)
+      stop = n + stop;
+
+    // Clamp negative out_f_bounds to 0
+    if (start < 0)
+      start = 0;
+    if (stop < 0)
+      stop = 0;
+
+    // Apply standard upper-bounds rules
+    if (start >= n)
+      return "*0\r\n";
+    if (stop >= n)
+      stop = n - 1;
+    if (start > stop)
+      return "*0\r\n";
+
+    // Jump to the start index
+    auto set_it = entry.zsetScoreMap.begin();
+    advance(set_it, start);
+
+    // Calculate how many elements we need to read
+    int count = stop - start + 1;
+
+    // Build the RESP array
+    string response = "*" + to_string(count) + "\r\n";
+
+    for (int i = 0; i < count; i++)
+    {
+      string member = set_it->second; // .second is the member string
+      response += "$" + to_string(member.size()) + "\r\n" + member + "\r\n";
+      set_it++; // Move to the next element
+    }
+
+    return response;
+  }
+
+  // -------- ZCARD --------
+  if (cmd == "ZCARD")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    auto it = gStorage.find(key);
+
+    // If key doesn't exist, cardinality is 0
+    if (it == gStorage.end())
+    {
+      return ":0\r\n";
+    }
+
+    Entry &entry = it->second;
+
+    // Type safety check
+    if (entry.type != ValueType::ZSET)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    // Get the size and return as a RESP integer
+    int size = entry.zsetMemberMap.size();
+
+    return ":" + to_string(size) + "\r\n";
+  }
+
+  // -------- ZSCORE --------
+  if (cmd == "ZSCORE")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    string member = parsed[2];
+
+    auto it = gStorage.find(key);
+
+    // If key doesn't exist, return Null Bulk String
+    if (it == gStorage.end())
+    {
+      return "$-1\r\n";
+    }
+
+    Entry &entry = it->second;
+
+    // Type safety check
+    if (entry.type != ValueType::ZSET)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    // If member doesn't exist, return Null Bulk String
+    if (entry.zsetMemberMap.find(member) == entry.zsetMemberMap.end())
+    {
+      return "$-1\r\n";
+    }
+
+    // Get the score
+    double score = entry.zsetMemberMap[member];
+
+    // Format the double with maximum 64-bit precision (17 digits)
+    // ostringstream automatically drops useless trailing zeros!
+    ostringstream oss;
+    oss << setprecision(17) << score;
+    string score_str = oss.str();
+
+    //  Return as a RESP bulk string
+    return "$" + to_string(score_str.size()) + "\r\n" + score_str + "\r\n";
+  }
+
+  // -------- ZREM --------
+  if (cmd == "ZREM")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+
+    auto it = gStorage.find(key);
+
+    //If key doesn't exist, 0 members were removed
+    if (it == gStorage.end())
+    {
+      return ":0\r\n";
+    }
+
+    Entry &entry = it->second;
+
+    //Type safety check
+    if (entry.type != ValueType::ZSET)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    int removed = 0;
+
+    //Loop through all provided members and remove them
+    for (int i = 2; i < parsed.size(); i++)
+    {
+      string member = parsed[i];
+
+      // Check if the member actually exists in our ZSET
+      auto mem_it = entry.zsetMemberMap.find(member);
+      if (mem_it != entry.zsetMemberMap.end())
+      {
+        double score = mem_it->second;
+
+        // Remove from the sorted set (O(log N))
+        entry.zsetScoreMap.erase({score, member});
+
+        // Remove from the hash map (O(1))
+        entry.zsetMemberMap.erase(mem_it);
+
+        removed++;
+      }
+    }
+
+    //Return the total number of removed elements as a RESP integer
+    return ":" + to_string(removed) + "\r\n";
+  }
 }
 
 // once you got the masterport  then replica connect to server (create socket then connect and respond to PING")
@@ -1524,6 +2034,142 @@ void process_master_commands()
   }
 }
 
+// ================= RDB PARSER =================
+
+uint8_t read_byte(ifstream &f)
+{
+  char c;
+  f.read(&c, 1);
+  return (uint8_t)c;
+}
+
+pair<int, bool> parse_length(ifstream &f)
+{
+  uint8_t byte = read_byte(f);
+  int type = (byte & 0xC0) >> 6; // Get the first two bits
+
+  if (type == 0) // 00: The next 6 bits represent the length
+  {
+    return {byte & 0x3F, false};
+  }
+  else if (type == 1) // 01: Read one more byte. 14 bits represent length
+  {
+    uint8_t next = read_byte(f);
+    return {((byte & 0x3F) << 8) | next, false};
+  }
+  else if (type == 2) // 10: Discard 6 bits, read next 4 bytes as big-endian
+  {
+    uint32_t len = ((uint32_t)read_byte(f) << 24) |
+                   ((uint32_t)read_byte(f) << 16) |
+                   ((uint32_t)read_byte(f) << 8) |
+                   (uint32_t)read_byte(f);
+    return {len, false};
+  }
+  else // 11: Special string encoding
+  {
+    return {byte & 0x3F, true};
+  }
+}
+
+string parse_string(ifstream &f)
+{
+  auto [len, is_special] = parse_length(f);
+
+  if (is_special)
+  {
+    if (len == 0) // 8-bit integer
+    {
+      int8_t val;
+      f.read((char *)&val, 1);
+      return to_string(val);
+    }
+    else if (len == 1) // 16-bit integer (little endian)
+    {
+      int16_t val;
+      f.read((char *)&val, 2);
+      return to_string(val);
+    }
+    else if (len == 2) // 32-bit integer (little endian)
+    {
+      int32_t val;
+      f.read((char *)&val, 4);
+      return to_string(val);
+    }
+  }
+
+  // Normal string
+  string s(len, '\0');
+  f.read(&s[0], len);
+  return s;
+}
+
+void load_rdb_file()
+{
+  if (config_dir.empty() || config_dbfilename.empty())
+    return;
+
+  string path = config_dir + "/" + config_dbfilename;
+  ifstream f(path, ios::binary);
+
+  if (!f.is_open())
+    return; // File doesn't exist yet, start empty
+
+  // Skip the 9-byte "REDIS0011" header
+  f.seekg(9);
+
+  while (f.peek() != EOF)
+  {
+    uint8_t op = read_byte(f);
+
+    if (op == 0xFF) // End of file
+      break;
+
+    if (op == 0xFA) // Metadata subsection
+    {
+      parse_string(f); // key
+      parse_string(f); // val
+    }
+    else if (op == 0xFE) // Database subsection
+    {
+      parse_length(f); // db index
+    }
+    else if (op == 0xFB) // Hash table sizes
+    {
+      parse_length(f); // total keys
+      parse_length(f); // keys with expiry
+    }
+    else // It's a key-value pair!
+    {
+      long long expiry = -1;
+
+      if (op == 0xFC) // Timestamp in ms
+      {
+        uint64_t ms;
+        f.read((char *)&ms, 8);
+        expiry = ms;
+        op = read_byte(f); // Read the value type byte that follows
+      }
+      else if (op == 0xFD) // Timestamp in seconds
+      {
+        uint32_t s;
+        f.read((char *)&s, 4);
+        expiry = (long long)s * 1000;
+        op = read_byte(f); // Read the value type byte that follows
+      }
+
+      // 'op' is now the value type (0 = string)
+      string key = parse_string(f);
+      string val = parse_string(f);
+
+      Entry e;
+      e.type = ValueType::STRING;
+      e.strValue = val;
+      e.expiry = expiry;
+      gStorage[key] = e;
+    }
+  }
+}
+
 // ================= MAIN SERVER =================
 
 int main(int argc, char *argv[]) // for multiple servers in different prt
@@ -1558,7 +2204,19 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
 
       i++;
     }
+    else if (arg == "--dir" && i + 1 < argc)
+    {
+      config_dir = argv[i + 1];
+      i++;
+    }
+    else if (arg == "--dbfilename" && i + 1 < argc)
+    {
+      config_dbfilename = argv[i + 1];
+      i++;
+    }
   }
+
+  load_rdb_file();
 
   int server_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_fd < 0)

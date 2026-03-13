@@ -16,7 +16,7 @@
 #include <unordered_set>
 #include <cmath>
 #include <climits> //for LLONG_MAX
-# include <fstream>
+#include <fstream>
 // #include <openssl/bio.h>
 // #include <openssl/evp.h>
 // #include <openssl/buffer.h>
@@ -55,6 +55,9 @@ string empty_rdb =
 
 vector<int> replicas;
 int master_fd = -1; // global master socket connectuion
+
+// ================= PUB/SUB STATE =================
+unordered_map<int, unordered_set<string>> client_subscriptions; // we use unordered_set because we donot want to subscribe the same channel twice for the same client
 
 // ================= STORAGE =================
 enum class ValueType
@@ -1471,6 +1474,35 @@ string handle_command(const vector<string> &parsed, int client_fd)
       return response;
     }
     return "*0\r\n";
+  }
+
+  // -------- SUBSCRIBE --------
+  if (cmd == "SUBSCRIBE")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    string response = "";
+
+    // A client can subscribe to multiple channels in one command
+    for (int i = 1; i < parsed.size(); i++)
+    {
+      string channel = parsed[i];
+
+      // Add the channel to this specific client's subscription set
+      client_subscriptions[client_fd].insert(channel);
+
+      // Get the total number of channels this client is currently subscribed to
+      int count = client_subscriptions[client_fd].size();
+
+      // Build the RESP array: ["subscribe", channel_name, total_subscriptions]
+      response += "*3\r\n";
+      response += "$9\r\nsubscribe\r\n";
+      response += "$" + to_string(channel.size()) + "\r\n" + channel + "\r\n";
+      response += ":" + to_string(count) + "\r\n";
+    }
+
+    return response;
   }
 }
 

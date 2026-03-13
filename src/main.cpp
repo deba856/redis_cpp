@@ -1654,7 +1654,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
       }
       string member = parsed[i + 1];
 
-      //heck if the member already exists
+      // heck if the member already exists
       if (entry.zsetMemberMap.count(member))
       {
         double old_score = entry.zsetMemberMap[member];
@@ -1678,6 +1678,48 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     // Return the number of newly added elements as a RESP integer
     return ":" + to_string(added) + "\r\n";
+  }
+
+  // -------- ZRANK --------
+  if (cmd == "ZRANK")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    string member = parsed[2];
+
+    auto it = gStorage.find(key);
+
+    //  If key doesn't exist, return Null Bulk String
+    if (it == gStorage.end())
+    {
+      return "$-1\r\n";
+    }
+
+    Entry &entry = it->second;
+
+    // Type safety check
+    if (entry.type != ValueType::ZSET)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    // If the member doesn't exist in the set, return Null Bulk String
+    if (entry.zsetMemberMap.find(member) == entry.zsetMemberMap.end())
+    {
+      return "$-1\r\n";
+    }
+
+    //  Member exists! Grab its exact score
+    double score = entry.zsetMemberMap[member];
+
+    //  Find where this {score, member} pair sits in our perfectly sorted set
+    auto set_it = entry.zsetScoreMap.find({score, member});
+
+    //  Calculate the 0-based index (rank) by measuring the distance from the start
+    int rank = distance(entry.zsetScoreMap.begin(), set_it);
+
+    // Return the rank as a RESP integer
+    return ":" + to_string(rank) + "\r\n";
   }
 }
 

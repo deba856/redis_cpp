@@ -1734,7 +1734,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     auto it = gStorage.find(key);
 
-    //If key doesn't exist, return empty array
+    // If key doesn't exist, return empty array
     if (it == gStorage.end())
     {
       return "*0\r\n";
@@ -1747,7 +1747,23 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     int n = entry.zsetScoreMap.size();
 
-    //  Apply Boundary Rules
+    // Safety check for empty set
+    if (n == 0)
+      return "*0\r\n";
+
+    // Handle negative indices
+    if (start < 0)
+      start = n + start;
+    if (stop < 0)
+      stop = n + stop;
+
+    // Clamp negative out_f_bounds to 0
+    if (start < 0)
+      start = 0;
+    if (stop < 0)
+      stop = 0;
+
+    // Apply standard upper-bounds rules
     if (start >= n)
       return "*0\r\n";
     if (stop >= n)
@@ -1755,14 +1771,14 @@ string handle_command(const vector<string> &parsed, int client_fd)
     if (start > stop)
       return "*0\r\n";
 
-    //  Jump to the start index
+    // Jump to the start index
     auto set_it = entry.zsetScoreMap.begin();
     advance(set_it, start);
 
-    //  Calculate how many elements we need to read
+    // Calculate how many elements we need to read
     int count = stop - start + 1;
 
-    //  Build the RESP array
+    // Build the RESP array
     string response = "*" + to_string(count) + "\r\n";
 
     for (int i = 0; i < count; i++)

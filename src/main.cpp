@@ -1574,6 +1574,36 @@ string handle_command(const vector<string> &parsed, int client_fd)
     // Return the count as a RESP integer
     return ":" + to_string(count) + "\r\n";
   }
+
+  // -------- UNSUBSCRIBE --------
+  if (cmd == "UNSUBSCRIBE")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments\r\n";
+
+    string response = "";
+
+    // A client can unsubscribe from multiple channels in one command
+    for (int i = 1; i < parsed.size(); i++)
+    {
+      string channel = parsed[i];
+
+      // Remove the channel from this specific client's subscription set
+      // (If it doesn't exist, erase() safely does nothing)
+      client_subscriptions[client_fd].erase(channel);
+
+      // Get the updated number of channels this client is subscribed to
+      int count = client_subscriptions[client_fd].size();
+
+      // Build the RESP array: ["unsubscribe", channel_name, remaining_subscriptions]
+      response += "*3\r\n";
+      response += "$11\r\nunsubscribe\r\n";
+      response += "$" + to_string(channel.size()) + "\r\n" + channel + "\r\n";
+      response += ":" + to_string(count) + "\r\n";
+    }
+
+    return response;
+  }
 }
 
 // once you got the masterport  then replica connect to server (create socket then connect and respond to PING")

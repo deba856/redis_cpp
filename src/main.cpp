@@ -1815,8 +1815,53 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     // Get the size and return as a RESP integer
     int size = entry.zsetMemberMap.size();
-    
+
     return ":" + to_string(size) + "\r\n";
+  }
+
+  // -------- ZSCORE --------
+  if (cmd == "ZSCORE")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    string member = parsed[2];
+
+    auto it = gStorage.find(key);
+
+    //If key doesn't exist, return Null Bulk String
+    if (it == gStorage.end())
+    {
+      return "$-1\r\n";
+    }
+
+    Entry &entry = it->second;
+
+    //Type safety check
+    if (entry.type != ValueType::ZSET)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    //If member doesn't exist, return Null Bulk String
+    if (entry.zsetMemberMap.find(member) == entry.zsetMemberMap.end())
+    {
+      return "$-1\r\n";
+    }
+
+    //Get the score
+    double score = entry.zsetMemberMap[member];
+
+    //Format the double to remove trailing zeros (e.g., 30.100000 -> 30.1)
+    string score_str = to_string(score);
+    score_str.erase(score_str.find_last_not_of('0') + 1, string::npos);
+
+    // If we erased all decimals and hit the decimal point, remove that too (e.g., 100. -> 100)
+    if (score_str.back() == '.')
+    {
+      score_str.pop_back();
+    }
+    //Return as a RESP bulk string
+    return "$" + to_string(score_str.size()) + "\r\n" + score_str + "\r\n";
   }
 }
 

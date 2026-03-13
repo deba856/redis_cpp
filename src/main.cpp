@@ -283,6 +283,22 @@ string handle_command(const vector<string> &parsed, int client_fd)
   string cmd = parsed[0];
   transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
 
+  // If this client has active subscriptions, they are in Subscribed Mode
+  if (client_subscriptions.count(client_fd) > 0 && !client_subscriptions[client_fd].empty())
+  {
+    // Check if the command is in the whitelist
+    if (cmd != "SUBSCRIBE" && cmd != "UNSUBSCRIBE" &&
+        cmd != "PSUBSCRIBE" && cmd != "PUNSUBSCRIBE" &&
+        cmd != "PING" && cmd != "QUIT" && cmd != "RESET")
+    {
+      // Convert the command to lowercase for the error message
+      string cmd_lower = parsed[0];
+      transform(cmd_lower.begin(), cmd_lower.end(), cmd_lower.begin(), ::tolower);
+
+      return "-ERR Can't execute '" + cmd_lower + "': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context\r\n";
+    }
+  }
+
   // If inside MULTI → queue commands
   if (inTransaction[client_fd] && cmd != "EXEC" && cmd != "MULTI" && cmd != "DISCARD")
   {

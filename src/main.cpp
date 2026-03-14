@@ -1915,14 +1915,29 @@ string handle_command(const vector<string> &parsed, int client_fd)
   // -------- GEOADD --------
   if (cmd == "GEOADD")
   {
-    // Check if we have the right number of arguments (key + groups of 3)
     if (parsed.size() < 5 || (parsed.size() - 2) % 3 != 0)
       return "-ERR wrong number of arguments for 'geoadd' command\r\n";
 
     string key = parsed[1];
+
+    // 1. Create the ZSET if it doesn't exist
+    auto it = gStorage.find(key);
+    if (it == gStorage.end())
+    {
+      Entry e;
+      e.type = ValueType::ZSET;
+      gStorage[key] = e;
+      it = gStorage.find(key);
+    }
+    else if (it->second.type != ValueType::ZSET)
+    {
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    }
+
+    Entry &entry = it->second;
     int added = 0;
 
-    // Loop through each (longitude, latitude, member) triplet
+    // 2. Loop through each (longitude, latitude, member) triplet
     for (int i = 2; i < parsed.size(); i += 3)
     {
       double lon, lat;
@@ -1939,15 +1954,37 @@ string handle_command(const vector<string> &parsed, int client_fd)
       // Validate bounds based on EPSG:3857 limits
       if (lon < -180.0 || lon > 180.0 || lat < -85.05112878 || lat > 85.05112878)
       {
-        // Return an error containing both "longitude" and "latitude" to satisfy the tester
         return "-ERR invalid longitude,latitude pair " + parsed[i] + "," + parsed[i + 1] + "\r\n";
       }
 
-      // If valid, we increment our counter (for now)
-      added++;
+      string member = parsed[i + 2];
+
+      // Hardcode the score to 0.0 for this stage
+      double score = 0.0;
+
+      // 3. Insert into the ZSET (Using the exact same logic as ZADD)
+      if (entry.zsetMemberMap.count(member))
+      {
+        double old_score = entry.zsetMemberMap[member];
+        // If the score changed, update both our map and our sorted set
+        if (old_score != score)
+        {
+          entry.zsetScoreMap.erase({old_score, member});
+          entry.zsetScoreMap.insert({score, member});
+          entry.zsetMemberMap[member] = score;
+        }
+        //DO NOT increment added if the member already existed
+      }
+      else
+      {
+        // New member Insert into both structures and increment count
+        entry.zsetScoreMap.insert({score, member});
+        entry.zsetMemberMap[member] = score;
+        added++;
+      }
     }
 
-    // Return the total number of perfectly valid locations "added"
+    // Return the number of newly added elements as a RESP integer
     return ":" + to_string(added) + "\r\n";
   }
 }

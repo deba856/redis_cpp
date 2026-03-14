@@ -1873,7 +1873,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     auto it = gStorage.find(key);
 
-    //If key doesn't exist, 0 members were removed
+    // If key doesn't exist, 0 members were removed
     if (it == gStorage.end())
     {
       return ":0\r\n";
@@ -1881,13 +1881,13 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     Entry &entry = it->second;
 
-    //Type safety check
+    // Type safety check
     if (entry.type != ValueType::ZSET)
       return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 
     int removed = 0;
 
-    //Loop through all provided members and remove them
+    // Loop through all provided members and remove them
     for (int i = 2; i < parsed.size(); i++)
     {
       string member = parsed[i];
@@ -1908,8 +1908,23 @@ string handle_command(const vector<string> &parsed, int client_fd)
       }
     }
 
-    //Return the total number of removed elements as a RESP integer
+    // Return the total number of removed elements as a RESP integer
     return ":" + to_string(removed) + "\r\n";
+  }
+
+  // -------- GEOADD --------
+  if (cmd == "GEOADD")
+  {
+    // GEOADD key longitude latitude member
+    if (parsed.size() < 5)
+      return "-ERR wrong number of arguments\r\n";
+
+    // subtract 2 for the command itself and the key.
+    //  The rest of the arguments are grouped in triplets (lon, lat, member).
+    int added = (parsed.size() - 2) / 3;
+
+    // Return the number of elements "added" as a RESP integer
+    return ":" + to_string(added) + "\r\n";
   }
 }
 

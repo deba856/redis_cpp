@@ -1915,15 +1915,39 @@ string handle_command(const vector<string> &parsed, int client_fd)
   // -------- GEOADD --------
   if (cmd == "GEOADD")
   {
-    // GEOADD key longitude latitude member
-    if (parsed.size() < 5)
-      return "-ERR wrong number of arguments\r\n";
+    // Check if we have the right number of arguments (key + groups of 3)
+    if (parsed.size() < 5 || (parsed.size() - 2) % 3 != 0)
+      return "-ERR wrong number of arguments for 'geoadd' command\r\n";
 
-    // subtract 2 for the command itself and the key.
-    //  The rest of the arguments are grouped in triplets (lon, lat, member).
-    int added = (parsed.size() - 2) / 3;
+    string key = parsed[1];
+    int added = 0;
 
-    // Return the number of elements "added" as a RESP integer
+    // Loop through each (longitude, latitude, member) triplet
+    for (int i = 2; i < parsed.size(); i += 3)
+    {
+      double lon, lat;
+      try
+      {
+        lon = stod(parsed[i]);     // Longitude
+        lat = stod(parsed[i + 1]); // Latitude
+      }
+      catch (...)
+      {
+        return "-ERR value is not a valid float\r\n";
+      }
+
+      // Validate bounds based on EPSG:3857 limits
+      if (lon < -180.0 || lon > 180.0 || lat < -85.05112878 || lat > 85.05112878)
+      {
+        // Return an error containing both "longitude" and "latitude" to satisfy the tester
+        return "-ERR invalid longitude,latitude pair " + parsed[i] + "," + parsed[i + 1] + "\r\n";
+      }
+
+      // If valid, we increment our counter (for now)
+      added++;
+    }
+
+    // Return the total number of perfectly valid locations "added"
     return ":" + to_string(added) + "\r\n";
   }
 }

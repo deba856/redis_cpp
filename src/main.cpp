@@ -281,6 +281,48 @@ vector<string> resp_parser(char *arr)
   return res;
 }
 
+// ================= GEOHASH CALCULATOR =================
+//it takes the longitude and latitude, cuts the world in half repeatedly, and records whether your point falls 
+// in the top/bottom or left/right half. It interleaves those binary choices into a massive 52-bit integer.
+uint64_t calculate_geohash(double lon, double lat)
+{
+  double min_lat = -85.05112878, max_lat = 85.05112878;
+  double min_lon = -180.0, max_lon = 180.0;
+
+  uint64_t score = 0;
+
+  for (int i = 0; i < 26; i++)
+  {
+    // Longitude bit
+    double mid_lon = (min_lon + max_lon) / 2.0;
+    if (lon >= mid_lon)
+    {
+      score = (score << 1) | 1;
+      min_lon = mid_lon;
+    }
+    else
+    {
+      score = (score << 1) | 0;
+      max_lon = mid_lon;
+    }
+
+    // Latitude bit
+    double mid_lat = (min_lat + max_lat) / 2.0;
+    if (lat >= mid_lat)
+    {
+      score = (score << 1) | 1;
+      min_lat = mid_lat;
+    }
+    else
+    {
+      score = (score << 1) | 0;
+      max_lat = mid_lat;
+    }
+  }
+
+  return score;
+}
+
 // ================= COMMAND HANDLER =================
 
 string handle_command(const vector<string> &parsed, int client_fd)
@@ -1959,8 +2001,9 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
       string member = parsed[i + 2];
 
-      // Hardcode the score to 0.0 for this stage
-      double score = 0.0;
+      // Calculate the 52-bit Geohash and store it as our double score
+      // (A standard double has 53 bits of precision, so this fits perfectly without loss)
+      double score = (double)calculate_geohash(lon, lat);
 
       // 3. Insert into the ZSET (Using the exact same logic as ZADD)
       if (entry.zsetMemberMap.count(member))
@@ -1973,7 +2016,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
           entry.zsetScoreMap.insert({score, member});
           entry.zsetMemberMap[member] = score;
         }
-        //DO NOT increment added if the member already existed
+        // DO NOT increment added if the member already existed
       }
       else
       {

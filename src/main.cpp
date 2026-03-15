@@ -53,6 +53,16 @@ struct AclUser
 
 unordered_map<string, AclUser> gAclUsers;
 
+// ================= CLIENT STATE =================
+// for authentication purpose,after adding passsword to default user then all next connections will be unauthenticated
+struct ClientState
+{
+  bool is_authenticated = false;
+  string username = "";
+};
+
+unordered_map<int, ClientState> client_states;
+
 // ================= STORAGE =================
 enum class ValueType
 {
@@ -347,6 +357,15 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
   string cmd = parsed[0];
   transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
+
+  // ---The Auth Guard ---
+  if (cmd != "AUTH" && cmd != "QUIT")
+  {
+    if (!client_states[client_fd].is_authenticated)
+    {
+      return "-NOAUTH Authentication required.\r\n";
+    }
+  }
 
   // If this client has active subscriptions, they are in Subscribed Mode
   if (client_subscriptions.count(client_fd) > 0 && !client_subscriptions[client_fd].empty())
@@ -2282,12 +2301,13 @@ string handle_command(const vector<string> &parsed, int client_fd)
       gAclUsers["default"] = AclUser();
     }
 
-    // 1. WHOAMI
+    // WHOAMI
     if (subcmd == "WHOAMI")
     {
-      return "$7\r\ndefault\r\n";
+      string uname = client_states[client_fd].username;
+      return "$" + to_string(uname.size()) + "\r\n" + uname + "\r\n";
     }
-    // 2. SETUSER
+    //SETUSER
     else if (subcmd == "SETUSER")
     {
       if (parsed.size() < 3)
@@ -2295,7 +2315,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
       string username = parsed[2];
 
-      // Create the user if they don't exist
+      //Create the user if they don't exist
       if (gAclUsers.find(username) == gAclUsers.end())
       {
         gAclUsers[username] = AclUser();
@@ -2321,7 +2341,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
       return "+OK\r\n";
     }
-    // 3. GETUSER
+    //GETUSER
     else if (subcmd == "GETUSER")
     {
       if (parsed.size() < 3)
@@ -2414,8 +2434,10 @@ string handle_command(const vector<string> &parsed, int client_fd)
       }
     }
 
-    if (match_found)
+    if (match_found || user.nopass)
     {
+      client_states[client_fd].is_authenticated = true;
+      client_states[client_fd].username = username;
       return "+OK\r\n";
     }
     else
@@ -2934,6 +2956,21 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
 
         if (client_fd >= 0)
           poll_fds.push_back({client_fd, POLLIN, 0});
+
+        // ---Check Auto-Auth on Connection ---
+        if (gAclUsers.find("default") == gAclUsers.end())
+        {
+          gAclUsers["default"] = AclUser(); // Ensure default exists
+        }
+
+        if (gAclUsers["default"].nopass)
+        {
+          client_states[client_fd] = {true, "default"};
+        }
+        else
+        {
+          client_states[client_fd] = {false, ""};
+        }
       }
       // handle command for replicas
       else if (poll_fds[i].fd == master_fd)

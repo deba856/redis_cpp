@@ -2265,12 +2265,9 @@ string handle_command(const vector<string> &parsed, int client_fd)
       // If the user exists (we only have "default" right now)
       if (username == "default")
       {
-        // Return a RESP array of 2 elements: ["flags", []]
-        // *2\r\n       (Array of 2 elements)
-        // $5\r\nflags\r\n (The word "flags")
-        // *0\r\n       (An empty array)
-        // Return a RESP array of 2 elements: ["flags", ["nopass"]]
-        return "*2\r\n$5\r\nflags\r\n*1\r\n$6\r\nnopass\r\n";
+      
+       // Return a RESP array of 4 elements: ["flags", ["nopass"], "passwords", []]
+        return "*4\r\n$5\r\nflags\r\n*1\r\n$6\r\nnopass\r\n$9\r\npasswords\r\n*0\r\n";
       }
       else
       {

@@ -24,6 +24,10 @@
 // #include <openssl/bio.h>
 // #include <openssl/evp.h>
 // #include <openssl/buffer.h>
+
+#include <openssl/sha.h>
+#include <iomanip>
+
 using namespace std;
 
 string empty_rdb =
@@ -39,6 +43,28 @@ int master_fd = -1; // global master socket connectuion
 
 // ================= PUB/SUB STATE =================
 unordered_map<int, unordered_set<string>> client_subscriptions; // we use unordered_set because we donot want to subscribe the same channel twice for the same client
+
+// ================= ACL STATE =================
+struct AclUser
+{
+  bool nopass = true;
+  vector<string> passwords;
+};
+
+unordered_map<string, AclUser> gAclUsers;
+
+string compute_sha256(const string &input)
+{
+  unsigned char hash[SHA256_DIGEST_LENGTH];
+  SHA256((const unsigned char *)input.c_str(), input.size(), hash);
+
+  stringstream ss;
+  for (int i = 0; i < SHA256_DIGEST_LENGTH; i++)
+  {
+    ss << hex << setw(2) << setfill('0') << (int)hash[i];
+  }
+  return ss.str();
+}
 
 // ================= STORAGE =================
 enum class ValueType
@@ -2249,12 +2275,52 @@ string handle_command(const vector<string> &parsed, int client_fd)
     string subcmd = parsed[1];
     transform(subcmd.begin(), subcmd.end(), subcmd.begin(), ::toupper);
 
-    // 1. WHOAMI
+    // Initialize "default" user if it doesn't exist yet
+    if (gAclUsers.find("default") == gAclUsers.end())
+    {
+      gAclUsers["default"] = AclUser();
+    }
+
+    // WHOAMI
     if (subcmd == "WHOAMI")
     {
       return "$7\r\ndefault\r\n";
     }
-    // 2. GETUSER
+    //SETUSER
+    else if (subcmd == "SETUSER")
+    {
+      if (parsed.size() < 3)
+        return "-ERR wrong number of arguments for 'acl|setuser' command\r\n";
+
+      string username = parsed[2];
+
+      // Create the user if they don't exist
+      if (gAclUsers.find(username) == gAclUsers.end())
+      {
+        gAclUsers[username] = AclUser();
+      }
+
+      AclUser &user = gAclUsers[username];
+
+      // Loop through all provided rules (e.g., ">mypassword")
+      for (int i = 3; i < parsed.size(); i++)
+      {
+        string rule = parsed[i];
+
+        // If the rule starts with '>', it's a password addition
+        if (rule.size() > 0 && rule[0] == '>')
+        {
+          string raw_pass = rule.substr(1);
+          string hash = compute_sha256(raw_pass);
+
+          user.passwords.push_back(hash);
+          user.nopass = false; // Security protocol: Remove the nopass flag
+        }
+      }
+
+      return "+OK\r\n";
+    }
+    // GETUSER
     else if (subcmd == "GETUSER")
     {
       if (parsed.size() < 3)
@@ -2262,21 +2328,32 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
       string username = parsed[2];
 
-      // If the user exists (we only have "default" right now)
-      if (username == "default")
+      // If user doesn't exist, return Null Bulk String
+      if (gAclUsers.find(username) == gAclUsers.end())
       {
-      
-       // Return a RESP array of 4 elements: ["flags", ["nopass"], "passwords", []]
-        return "*4\r\n$5\r\nflags\r\n*1\r\n$6\r\nnopass\r\n$9\r\npasswords\r\n*0\r\n";
-      }
-      else
-      {
-        // If the user doesn't exist, Redis returns a Null Bulk String
         return "$-1\r\n";
       }
+
+      AclUser &user = gAclUsers[username];
+
+      // Dynamically build the flags array
+      string flags_resp = user.nopass ? "*1\r\n$6\r\nnopass\r\n" : "*0\r\n";
+
+      // Dynamically build the passwords array
+      string pass_resp = "*" + to_string(user.passwords.size()) + "\r\n";
+      for (const string &p : user.passwords)
+      {
+        pass_resp += "$" + to_string(p.size()) + "\r\n" + p + "\r\n";
+      }
+
+      // Stitch it all together into the master 4-item array
+      string resp = "*4\r\n";
+      resp += "$5\r\nflags\r\n" + flags_resp;
+      resp += "$9\r\npasswords\r\n" + pass_resp;
+
+      return resp;
     }
 
-    // Catch-all for other ACL subcommands we haven't built yet
     string original_subcmd = parsed[1];
     return "-ERR Unknown subcommand or wrong number of arguments for 'ACL " + original_subcmd + "'\r\n";
   }

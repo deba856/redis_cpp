@@ -2269,7 +2269,8 @@ string handle_command(const vector<string> &parsed, int client_fd)
         // *2\r\n       (Array of 2 elements)
         // $5\r\nflags\r\n (The word "flags")
         // *0\r\n       (An empty array)
-        return "*2\r\n$5\r\nflags\r\n*0\r\n";
+        // Return a RESP array of 2 elements: ["flags", ["nopass"]]
+        return "*2\r\n$5\r\nflags\r\n*1\r\n$6\r\nnopass\r\n";
       }
       else
       {

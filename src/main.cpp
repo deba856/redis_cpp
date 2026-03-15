@@ -359,12 +359,11 @@ string handle_command(const vector<string> &parsed, int client_fd)
   transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
 
   // ---The Auth Guard ---
-  if (cmd != "AUTH" && cmd != "QUIT")
-  {
-    if (!client_states[client_fd].is_authenticated)
-    {
-      return "-NOAUTH Authentication required.\r\n";
-    }
+  // Always allow commands coming from the master server
+  if (client_fd != master_fd && cmd != "AUTH" && cmd != "QUIT") {
+      if (!client_states[client_fd].is_authenticated) {
+          return "-NOAUTH Authentication required.\r\n";
+      }
   }
 
   // If this client has active subscriptions, they are in Subscribed Mode

@@ -2053,7 +2053,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
     {
       string member = parsed[i];
 
-      //If member exists, decode the actual coordinates!
+      // If member exists, decode the actual coordinates!
       if (entry.zsetMemberMap.count(member))
       {
         double score = entry.zsetMemberMap[member];
@@ -2083,8 +2083,67 @@ string handle_command(const vector<string> &parsed, int client_fd)
     return response;
   }
 
-  // Catch-all return for commands we haven't implemented!
-  return "-ERR unknown command\r\n";
+  // -------- GEODIST --------
+  if (cmd == "GEODIST")
+  {
+    if (parsed.size() < 4)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    string m1 = parsed[2];
+    string m2 = parsed[3];
+
+    auto it = gStorage.find(key);
+
+    // If the key doesn't exist, return a Null Bulk String
+    if (it == gStorage.end())
+      return "$-1\r\n";
+
+    Entry &entry = it->second;
+    if (entry.type != ValueType::ZSET)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    // If either member doesn't exist in the set, return a Null Bulk String
+    if (entry.zsetMemberMap.find(m1) == entry.zsetMemberMap.end() ||
+        entry.zsetMemberMap.find(m2) == entry.zsetMemberMap.end())
+    {
+      return "$-1\r\n";
+    }
+
+    // 1. Get the scores (the 52-bit Geohash integers)
+    double score1 = entry.zsetMemberMap[m1];
+    double score2 = entry.zsetMemberMap[m2];
+
+    // 2. Decode the scores back into approximate coordinates
+    Coordinates c1 = decode(static_cast<uint64_t>(score1));
+    Coordinates c2 = decode(static_cast<uint64_t>(score2));
+
+    //--------Haversine Formula----------
+    const double EARTH_RADIUS = 6372797.560856; // Exact value required by Redis
+    const double PI = 3.14159265358979323846;   // Safest way to ensure M_PI compiles
+
+    // Convert degrees to radians
+    double lat1 = c1.latitude * PI / 180.0;
+    double lon1 = c1.longitude * PI / 180.0;
+    double lat2 = c2.latitude * PI / 180.0;
+    double lon2 = c2.longitude * PI / 180.0;
+
+    double dlat = lat2 - lat1;
+    double dlon = lon2 - lon1;
+
+    // Calculate Distance
+    double a = sin(dlat / 2.0) * sin(dlat / 2.0) +
+               cos(lat1) * cos(lat2) * sin(dlon / 2.0) * sin(dlon / 2.0);
+    double c_val = 2.0 * asin(sqrt(a));
+    double distance = EARTH_RADIUS * c_val;
+
+    // Format to a RESP bulk string (safely locked to 4 decimal places)
+    ostringstream oss;
+    oss << fixed << setprecision(4) << distance;
+    string dist_str = oss.str();
+
+    return "$" + to_string(dist_str.size()) + "\r\n" + dist_str + "\r\n";
+  }
 }
 
 // once you got the masterport  then replica connect to server (create socket then connect and respond to PING")

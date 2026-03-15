@@ -2358,6 +2358,71 @@ string handle_command(const vector<string> &parsed, int client_fd)
     string original_subcmd = parsed[1];
     return "-ERR Unknown subcommand or wrong number of arguments for 'ACL " + original_subcmd + "'\r\n";
   }
+
+  // -------- AUTH --------
+  if (cmd == "AUTH")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments for 'auth' command\r\n";
+
+    string username;
+    string password;
+
+    // Handle both modern `AUTH username password` and legacy `AUTH password`
+    if (parsed.size() == 2)
+    {
+      username = "default";
+      password = parsed[1];
+    }
+    else
+    {
+      username = parsed[1];
+      password = parsed[2];
+    }
+
+    // Initialize "default" user if they haven't been created yet
+    if (gAclUsers.find("default") == gAclUsers.end())
+    {
+      gAclUsers["default"] = AclUser();
+    }
+
+    // Check if the user exists
+    auto it = gAclUsers.find(username);
+    if (it == gAclUsers.end())
+    {
+      return "-WRONGPASS invalid username-password pair or user is disabled.\r\n";
+    }
+
+    AclUser &user = it->second;
+
+    // If the user has 'nopass' active, any password succeeds
+    if (user.nopass)
+    {
+      return "+OK\r\n";
+    }
+
+    // Hash the provided password and see if it matches any saved hashes
+    string hashed_pass = compute_sha256(password);
+    bool match_found = false;
+
+    for (const string &stored_hash : user.passwords)
+    {
+      if (stored_hash == hashed_pass)
+      {
+        match_found = true;
+        break;
+      }
+    }
+
+    if (match_found)
+    {
+      return "+OK\r\n";
+    }
+    else
+    {
+      return "-WRONGPASS invalid username-password pair or user is disabled.\r\n";
+    }
+  }
 }
 
 // once you got the masterport  then replica connect to server (create socket then connect and respond to PING")

@@ -24,6 +24,10 @@
 // #include <openssl/bio.h>
 // #include <openssl/evp.h>
 // #include <openssl/buffer.h>
+
+#include <openssl/sha.h>
+#include <iomanip>
+
 using namespace std;
 
 string empty_rdb =
@@ -39,6 +43,25 @@ int master_fd = -1; // global master socket connectuion
 
 // ================= PUB/SUB STATE =================
 unordered_map<int, unordered_set<string>> client_subscriptions; // we use unordered_set because we donot want to subscribe the same channel twice for the same client
+
+// ================= ACL STATE =================
+struct AclUser
+{
+  bool nopass = true;
+  vector<string> passwords;
+};
+
+unordered_map<string, AclUser> gAclUsers;
+
+// ================= CLIENT STATE =================
+// for authentication purpose,after adding passsword to default user then all next connections will be unauthenticated
+struct ClientState
+{
+  bool is_authenticated = false;
+  string username = "";
+};
+
+unordered_map<int, ClientState> client_states;
 
 // ================= STORAGE =================
 enum class ValueType
@@ -310,6 +333,20 @@ struct Coordinates
 uint64_t encode(double latitude, double longitude);
 Coordinates decode(uint64_t geo_code);
 
+//--------SHA-256---------
+string compute_sha256(const string &input)
+{
+  unsigned char hash[SHA256_DIGEST_LENGTH];
+  SHA256((const unsigned char *)input.c_str(), input.size(), hash);
+
+  stringstream ss;
+  for (int i = 0; i < SHA256_DIGEST_LENGTH; i++)
+  {
+    ss << hex << setw(2) << setfill('0') << (int)hash[i];
+  }
+  return ss.str();
+}
+
 // ================= COMMAND HANDLER =================
 
 string handle_command(const vector<string> &parsed, int client_fd)
@@ -320,6 +357,14 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
   string cmd = parsed[0];
   transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
+
+  // ---The Auth Guard ---
+  // Always allow commands coming from the master server
+  if (client_fd != master_fd && cmd != "AUTH" && cmd != "QUIT") {
+      if (!client_states[client_fd].is_authenticated) {
+          return "-NOAUTH Authentication required.\r\n";
+      }
+  }
 
   // If this client has active subscriptions, they are in Subscribed Mode
   if (client_subscriptions.count(client_fd) > 0 && !client_subscriptions[client_fd].empty())
@@ -2178,7 +2223,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
       }
     }
 
-    //Convert the search radius to meters
+    // Convert the search radius to meters
     double radius_m = radius;
     if (unit == "km")
       radius_m *= 1000.0;
@@ -2205,7 +2250,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
     double lat1 = target_lat * PI / 180.0;
     double lon1 = target_lon * PI / 180.0;
 
-    //Scan all members and check their distance
+    // Scan all members and check their distance
     for (auto const &[member, score] : entry.zsetMemberMap)
     {
       // Decode the 52-bit Geohash integer back to approximate coordinates
@@ -2223,7 +2268,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
       double c_val = 2.0 * asin(sqrt(a));
       double distance = EARTH_RADIUS * c_val;
 
-      //If within radius, it's a match!
+      // If within radius, it's a match!
       if (distance <= radius_m)
       {
         results.push_back(member);
@@ -2238,6 +2283,166 @@ string handle_command(const vector<string> &parsed, int client_fd)
     }
 
     return response;
+  }
+
+  // -------- ACL --------
+  if (cmd == "ACL")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments for 'acl' command\r\n";
+
+    string subcmd = parsed[1];
+    transform(subcmd.begin(), subcmd.end(), subcmd.begin(), ::toupper);
+
+    // Initialize "default" user if it doesn't exist yet
+    if (gAclUsers.find("default") == gAclUsers.end())
+    {
+      gAclUsers["default"] = AclUser();
+    }
+
+    // WHOAMI
+    if (subcmd == "WHOAMI")
+    {
+      string uname = client_states[client_fd].username;
+      return "$" + to_string(uname.size()) + "\r\n" + uname + "\r\n";
+    }
+    //SETUSER
+    else if (subcmd == "SETUSER")
+    {
+      if (parsed.size() < 3)
+        return "-ERR wrong number of arguments for 'acl|setuser' command\r\n";
+
+      string username = parsed[2];
+
+      //Create the user if they don't exist
+      if (gAclUsers.find(username) == gAclUsers.end())
+      {
+        gAclUsers[username] = AclUser();
+      }
+
+      AclUser &user = gAclUsers[username];
+
+      // Loop through all provided rules (e.g., ">mypassword")
+      for (int i = 3; i < parsed.size(); i++)
+      {
+        string rule = parsed[i];
+
+        // If the rule starts with '>', it's a password addition!
+        if (rule.size() > 0 && rule[0] == '>')
+        {
+          string raw_pass = rule.substr(1);
+          string hash = compute_sha256(raw_pass);
+
+          user.passwords.push_back(hash);
+          user.nopass = false; // Security protocol: Remove the nopass flag
+        }
+      }
+
+      return "+OK\r\n";
+    }
+    //GETUSER
+    else if (subcmd == "GETUSER")
+    {
+      if (parsed.size() < 3)
+        return "-ERR wrong number of arguments for 'acl|getuser' command\r\n";
+
+      string username = parsed[2];
+
+      // If user doesn't exist, return Null Bulk String
+      if (gAclUsers.find(username) == gAclUsers.end())
+      {
+        return "$-1\r\n";
+      }
+
+      AclUser &user = gAclUsers[username];
+
+      // Dynamically build the flags array
+      string flags_resp = user.nopass ? "*1\r\n$6\r\nnopass\r\n" : "*0\r\n";
+
+      // Dynamically build the passwords array
+      string pass_resp = "*" + to_string(user.passwords.size()) + "\r\n";
+      for (const string &p : user.passwords)
+      {
+        pass_resp += "$" + to_string(p.size()) + "\r\n" + p + "\r\n";
+      }
+
+      // Stitch it all together into the master 4-item array
+      string resp = "*4\r\n";
+      resp += "$5\r\nflags\r\n" + flags_resp;
+      resp += "$9\r\npasswords\r\n" + pass_resp;
+
+      return resp;
+    }
+
+    string original_subcmd = parsed[1];
+    return "-ERR Unknown subcommand or wrong number of arguments for 'ACL " + original_subcmd + "'\r\n";
+  }
+
+  // -------- AUTH --------
+  if (cmd == "AUTH")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments for 'auth' command\r\n";
+
+    string username;
+    string password;
+
+    // Handle both modern `AUTH username password` and legacy `AUTH password`
+    if (parsed.size() == 2)
+    {
+      username = "default";
+      password = parsed[1];
+    }
+    else
+    {
+      username = parsed[1];
+      password = parsed[2];
+    }
+
+    // Initialize "default" user if they haven't been created yet
+    if (gAclUsers.find("default") == gAclUsers.end())
+    {
+      gAclUsers["default"] = AclUser();
+    }
+
+    // Check if the user exists
+    auto it = gAclUsers.find(username);
+    if (it == gAclUsers.end())
+    {
+      return "-WRONGPASS invalid username-password pair or user is disabled.\r\n";
+    }
+
+    AclUser &user = it->second;
+
+    // If the user has 'nopass' active, any password succeeds
+    if (user.nopass)
+    {
+      return "+OK\r\n";
+    }
+
+    // Hash the provided password and see if it matches any saved hashes
+    string hashed_pass = compute_sha256(password);
+    bool match_found = false;
+
+    for (const string &stored_hash : user.passwords)
+    {
+      if (stored_hash == hashed_pass)
+      {
+        match_found = true;
+        break;
+      }
+    }
+
+    if (match_found || user.nopass)
+    {
+      client_states[client_fd].is_authenticated = true;
+      client_states[client_fd].username = username;
+      return "+OK\r\n";
+    }
+    else
+    {
+      return "-WRONGPASS invalid username-password pair or user is disabled.\r\n";
+    }
   }
 }
 
@@ -2750,6 +2955,21 @@ int main(int argc, char *argv[]) // for multiple servers in different prt
 
         if (client_fd >= 0)
           poll_fds.push_back({client_fd, POLLIN, 0});
+
+        // ---Check Auto-Auth on Connection ---
+        if (gAclUsers.find("default") == gAclUsers.end())
+        {
+          gAclUsers["default"] = AclUser(); // Ensure default exists
+        }
+
+        if (gAclUsers["default"].nopass)
+        {
+          client_states[client_fd] = {true, "default"};
+        }
+        else
+        {
+          client_states[client_fd] = {false, ""};
+        }
       }
       // handle command for replicas
       else if (poll_fds[i].fd == master_fd)

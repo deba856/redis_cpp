@@ -20,11 +20,11 @@
 #include <fstream>
 #include <sstream>
 #include <iomanip>
+#include <cstdint>
 // #include <openssl/bio.h>
 // #include <openssl/evp.h>
 // #include <openssl/buffer.h>
 using namespace std;
-
 
 string empty_rdb =
     "\x52\x45\x44\x49\x53\x30\x30\x30\x39\xfa\x09\x72\x65\x64\x69\x73\x2d"
@@ -262,44 +262,53 @@ vector<string> resp_parser(char *arr)
 // ================= GEOHASH CALCULATOR =================
 // it takes the longitude and latitude, cuts the world in half repeatedly, and records whether your point falls
 // in the top/bottom or left/right half. It interleaves those binary choices into a massive 52-bit integer.
-uint64_t calculate_geohash(double lon, double lat)
+// uint64_t calculate_geohash(double lon, double lat)
+// {
+//   double min_lat = -85.05112878, max_lat = 85.05112878;
+//   double min_lon = -180.0, max_lon = 180.0;
+
+//   uint64_t score = 0;
+
+//   for (int i = 0; i < 26; i++)
+//   {
+//     // Longitude bit
+//     double mid_lon = (min_lon + max_lon) / 2.0;
+//     if (lon >= mid_lon)
+//     {
+//       score = (score << 1) | 1;
+//       min_lon = mid_lon;
+//     }
+//     else
+//     {
+//       score = (score << 1) | 0;
+//       max_lon = mid_lon;
+//     }
+
+//     // Latitude bit
+//     double mid_lat = (min_lat + max_lat) / 2.0;
+//     if (lat >= mid_lat)
+//     {
+//       score = (score << 1) | 1;
+//       min_lat = mid_lat;
+//     }
+//     else
+//     {
+//       score = (score << 1) | 0;
+//       max_lat = mid_lat;
+//     }
+//   }
+
+//   return score;
+// }
+
+struct Coordinates
 {
-  double min_lat = -85.05112878, max_lat = 85.05112878;
-  double min_lon = -180.0, max_lon = 180.0;
+  double latitude;
+  double longitude;
+};
 
-  uint64_t score = 0;
-
-  for (int i = 0; i < 26; i++)
-  {
-    // Longitude bit
-    double mid_lon = (min_lon + max_lon) / 2.0;
-    if (lon >= mid_lon)
-    {
-      score = (score << 1) | 1;
-      min_lon = mid_lon;
-    }
-    else
-    {
-      score = (score << 1) | 0;
-      max_lon = mid_lon;
-    }
-
-    // Latitude bit
-    double mid_lat = (min_lat + max_lat) / 2.0;
-    if (lat >= mid_lat)
-    {
-      score = (score << 1) | 1;
-      min_lat = mid_lat;
-    }
-    else
-    {
-      score = (score << 1) | 0;
-      max_lat = mid_lat;
-    }
-  }
-
-  return score;
-}
+uint64_t encode(double latitude, double longitude);
+Coordinates decode(uint64_t geo_code);
 
 // ================= COMMAND HANDLER =================
 
@@ -1981,7 +1990,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
       // Calculate the 52-bit Geohash and store it as our double score
       // (A standard double has 53 bits of precision, so this fits perfectly without loss)
-      double score = (double)calculate_geohash(lon, lat);
+      double score = (double)encode(lat, lon);
 
       // 3. Insert into the ZSET (Using the exact same logic as ZADD)
       if (entry.zsetMemberMap.count(member))
@@ -2044,10 +2053,26 @@ string handle_command(const vector<string> &parsed, int client_fd)
     {
       string member = parsed[i];
 
-      // If member exists, return hardcoded ["0", "0"] for this stage
+      //If member exists, decode the actual coordinates!
       if (entry.zsetMemberMap.count(member))
       {
-        response += "*2\r\n$1\r\n0\r\n$1\r\n0\r\n";
+        double score = entry.zsetMemberMap[member];
+
+        // Cast the double score back to our 52-bit integer and decode
+        Coordinates coords = decode(static_cast<uint64_t>(score));
+
+        // Format coordinates with high precision to satisfy the tester
+        ostringstream lon_oss, lat_oss;
+        lon_oss << setprecision(17) << coords.longitude;
+        lat_oss << setprecision(17) << coords.latitude;
+
+        string lon_str = lon_oss.str();
+        string lat_str = lat_oss.str();
+
+        // Build the RESP array for this specific location
+        response += "*2\r\n";
+        response += "$" + to_string(lon_str.size()) + "\r\n" + lon_str + "\r\n";
+        response += "$" + to_string(lat_str.size()) + "\r\n" + lat_str + "\r\n";
       }
       // If member is missing, return a Null Array
       else

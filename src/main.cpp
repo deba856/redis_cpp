@@ -20,33 +20,11 @@
 #include <fstream>
 #include <sstream>
 #include <iomanip>
+#include <cstdint>
 // #include <openssl/bio.h>
 // #include <openssl/evp.h>
 // #include <openssl/buffer.h>
-
 using namespace std;
-
-// // base64 decoder for FULLRESYNC of RDB files
-// string base64_decode(const string &input)
-// {
-//   BIO *bio, *b64;
-//   int decodeLen = input.size();
-//   vector<char> buffer(decodeLen);
-
-//   bio = BIO_new_mem_buf(input.data(), input.size());
-//   b64 = BIO_new(BIO_f_base64());
-//   bio = BIO_push(b64, bio);
-
-//   BIO_set_flags(bio, BIO_FLAGS_BASE64_NO_NL);
-
-//   int len = BIO_read(bio, buffer.data(), buffer.size());
-//   BIO_free_all(bio);
-
-//   return string(buffer.data(), len);
-// }
-
-// string empty_rdb_base64 = "UkVESVMwMDA5+glyZWRpcy12ZXIDNy4yLjAA";
-// string empty_rdb = base64_decode(empty_rdb_base64);
 
 string empty_rdb =
     "\x52\x45\x44\x49\x53\x30\x30\x30\x39\xfa\x09\x72\x65\x64\x69\x73\x2d"
@@ -280,6 +258,57 @@ vector<string> resp_parser(char *arr)
 
   return res;
 }
+
+// ================= GEOHASH CALCULATOR =================
+// it takes the longitude and latitude, cuts the world in half repeatedly, and records whether your point falls
+// in the top/bottom or left/right half. It interleaves those binary choices into a massive 52-bit integer.
+// uint64_t calculate_geohash(double lon, double lat)
+// {
+//   double min_lat = -85.05112878, max_lat = 85.05112878;
+//   double min_lon = -180.0, max_lon = 180.0;
+
+//   uint64_t score = 0;
+
+//   for (int i = 0; i < 26; i++)
+//   {
+//     // Longitude bit
+//     double mid_lon = (min_lon + max_lon) / 2.0;
+//     if (lon >= mid_lon)
+//     {
+//       score = (score << 1) | 1;
+//       min_lon = mid_lon;
+//     }
+//     else
+//     {
+//       score = (score << 1) | 0;
+//       max_lon = mid_lon;
+//     }
+
+//     // Latitude bit
+//     double mid_lat = (min_lat + max_lat) / 2.0;
+//     if (lat >= mid_lat)
+//     {
+//       score = (score << 1) | 1;
+//       min_lat = mid_lat;
+//     }
+//     else
+//     {
+//       score = (score << 1) | 0;
+//       max_lat = mid_lat;
+//     }
+//   }
+
+//   return score;
+// }
+
+struct Coordinates
+{
+  double latitude;
+  double longitude;
+};
+
+uint64_t encode(double latitude, double longitude);
+Coordinates decode(uint64_t geo_code);
 
 // ================= COMMAND HANDLER =================
 
@@ -1873,7 +1902,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     auto it = gStorage.find(key);
 
-    //If key doesn't exist, 0 members were removed
+    // If key doesn't exist, 0 members were removed
     if (it == gStorage.end())
     {
       return ":0\r\n";
@@ -1881,13 +1910,13 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
     Entry &entry = it->second;
 
-    //Type safety check
+    // Type safety check
     if (entry.type != ValueType::ZSET)
       return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 
     int removed = 0;
 
-    //Loop through all provided members and remove them
+    // Loop through all provided members and remove them
     for (int i = 2; i < parsed.size(); i++)
     {
       string member = parsed[i];
@@ -1908,8 +1937,307 @@ string handle_command(const vector<string> &parsed, int client_fd)
       }
     }
 
-    //Return the total number of removed elements as a RESP integer
+    // Return the total number of removed elements as a RESP integer
     return ":" + to_string(removed) + "\r\n";
+  }
+
+  // -------- GEOADD --------
+  if (cmd == "GEOADD")
+  {
+    if (parsed.size() < 5 || (parsed.size() - 2) % 3 != 0)
+      return "-ERR wrong number of arguments for 'geoadd' command\r\n";
+
+    string key = parsed[1];
+
+    // 1. Create the ZSET if it doesn't exist
+    auto it = gStorage.find(key);
+    if (it == gStorage.end())
+    {
+      Entry e;
+      e.type = ValueType::ZSET;
+      gStorage[key] = e;
+      it = gStorage.find(key);
+    }
+    else if (it->second.type != ValueType::ZSET)
+    {
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    }
+
+    Entry &entry = it->second;
+    int added = 0;
+
+    // Loop through each (longitude, latitude, member) triplet
+    for (int i = 2; i < parsed.size(); i += 3)
+    {
+      double lon, lat;
+      try
+      {
+        lon = stod(parsed[i]);     // Longitude
+        lat = stod(parsed[i + 1]); // Latitude
+      }
+      catch (...)
+      {
+        return "-ERR value is not a valid float\r\n";
+      }
+
+      // Validate bounds based on EPSG:3857 limits
+      if (lon < -180.0 || lon > 180.0 || lat < -85.05112878 || lat > 85.05112878)
+      {
+        return "-ERR invalid longitude,latitude pair " + parsed[i] + "," + parsed[i + 1] + "\r\n";
+      }
+
+      string member = parsed[i + 2];
+
+      // Calculate the 52-bit Geohash and store it as our double score
+      // (A standard double has 53 bits of precision, so this fits perfectly without loss)
+      double score = (double)encode(lat, lon);
+
+      // 3. Insert into the ZSET (Using the exact same logic as ZADD)
+      if (entry.zsetMemberMap.count(member))
+      {
+        double old_score = entry.zsetMemberMap[member];
+        // If the score changed, update both our map and our sorted set
+        if (old_score != score)
+        {
+          entry.zsetScoreMap.erase({old_score, member});
+          entry.zsetScoreMap.insert({score, member});
+          entry.zsetMemberMap[member] = score;
+        }
+        // DO NOT increment added if the member already existed
+      }
+      else
+      {
+        // New member Insert into both structures and increment count
+        entry.zsetScoreMap.insert({score, member});
+        entry.zsetMemberMap[member] = score;
+        added++;
+      }
+    }
+
+    // Return the number of newly added elements as a RESP integer
+    return ":" + to_string(added) + "\r\n";
+  }
+
+  // -------- GEOPOS --------
+  if (cmd == "GEOPOS")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    int num_members = parsed.size() - 2;
+
+    // The response is always an array matching the number of requested members
+    string response = "*" + to_string(num_members) + "\r\n";
+
+    auto it = gStorage.find(key);
+
+    // If the key doesn't exist, return an array of Null Arrays
+    if (it == gStorage.end())
+    {
+      for (int i = 0; i < num_members; i++)
+      {
+        response += "*-1\r\n";
+      }
+      return response;
+    }
+
+    Entry &entry = it->second;
+
+    // Type safety check
+    if (entry.type != ValueType::ZSET)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    // Loop through each requested member
+    for (int i = 2; i < parsed.size(); i++)
+    {
+      string member = parsed[i];
+
+      // If member exists, decode the actual coordinates!
+      if (entry.zsetMemberMap.count(member))
+      {
+        double score = entry.zsetMemberMap[member];
+
+        // Cast the double score back to our 52-bit integer and decode
+        Coordinates coords = decode(static_cast<uint64_t>(score));
+
+        // Format coordinates with high precision to satisfy the tester
+        ostringstream lon_oss, lat_oss;
+        lon_oss << setprecision(17) << coords.longitude;
+        lat_oss << setprecision(17) << coords.latitude;
+
+        string lon_str = lon_oss.str();
+        string lat_str = lat_oss.str();
+
+        // Build the RESP array for this specific location
+        response += "*2\r\n";
+        response += "$" + to_string(lon_str.size()) + "\r\n" + lon_str + "\r\n";
+        response += "$" + to_string(lat_str.size()) + "\r\n" + lat_str + "\r\n";
+      }
+      // If member is missing, return a Null Array
+      else
+      {
+        response += "*-1\r\n";
+      }
+    }
+    return response;
+  }
+
+  // -------- GEODIST --------
+  if (cmd == "GEODIST")
+  {
+    if (parsed.size() < 4)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    string m1 = parsed[2];
+    string m2 = parsed[3];
+
+    auto it = gStorage.find(key);
+
+    // If the key doesn't exist, return a Null Bulk String
+    if (it == gStorage.end())
+      return "$-1\r\n";
+
+    Entry &entry = it->second;
+    if (entry.type != ValueType::ZSET)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    // If either member doesn't exist in the set, return a Null Bulk String
+    if (entry.zsetMemberMap.find(m1) == entry.zsetMemberMap.end() ||
+        entry.zsetMemberMap.find(m2) == entry.zsetMemberMap.end())
+    {
+      return "$-1\r\n";
+    }
+
+    // Get the scores (the 52-bit Geohash integers)
+    double score1 = entry.zsetMemberMap[m1];
+    double score2 = entry.zsetMemberMap[m2];
+
+    //  Decode the scores back into approximate coordinates
+    Coordinates c1 = decode(static_cast<uint64_t>(score1));
+    Coordinates c2 = decode(static_cast<uint64_t>(score2));
+
+    //--------Haversine Formula----------
+    const double EARTH_RADIUS = 6372797.560856; // Exact value required by Redis
+    const double PI = 3.14159265358979323846;   // Safest way to ensure M_PI compiles
+
+    // Convert degrees to radians
+    double lat1 = c1.latitude * PI / 180.0;
+    double lon1 = c1.longitude * PI / 180.0;
+    double lat2 = c2.latitude * PI / 180.0;
+    double lon2 = c2.longitude * PI / 180.0;
+
+    double dlat = lat2 - lat1;
+    double dlon = lon2 - lon1;
+
+    // Calculate Distance
+    double a = sin(dlat / 2.0) * sin(dlat / 2.0) +
+               cos(lat1) * cos(lat2) * sin(dlon / 2.0) * sin(dlon / 2.0);
+    double c_val = 2.0 * asin(sqrt(a));
+    double distance = EARTH_RADIUS * c_val;
+
+    // Format to a RESP bulk string (safely locked to 4 decimal places)
+    ostringstream oss;
+    oss << fixed << setprecision(4) << distance;
+    string dist_str = oss.str();
+
+    return "$" + to_string(dist_str.size()) + "\r\n" + dist_str + "\r\n";
+  }
+
+  // -------- GEOSEARCH --------
+  if (cmd == "GEOSEARCH")
+  {
+    if (parsed.size() < 8)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    double target_lon = 0, target_lat = 0;
+    double radius = 0;
+    string unit = "m";
+
+    // 1. Flexibly parse the arguments (FROMLONLAT and BYRADIUS could be in any order)
+    for (int i = 2; i < parsed.size(); i++)
+    {
+      string token = parsed[i];
+      transform(token.begin(), token.end(), token.begin(), ::toupper);
+
+      if (token == "FROMLONLAT" && i + 2 < parsed.size())
+      {
+        target_lon = stod(parsed[i + 1]);
+        target_lat = stod(parsed[i + 2]);
+        i += 2;
+      }
+      else if (token == "BYRADIUS" && i + 2 < parsed.size())
+      {
+        radius = stod(parsed[i + 1]);
+        string u = parsed[i + 2];
+        transform(u.begin(), u.end(), u.begin(), ::tolower);
+        unit = u;
+        i += 2;
+      }
+    }
+
+    //Convert the search radius to meters
+    double radius_m = radius;
+    if (unit == "km")
+      radius_m *= 1000.0;
+    else if (unit == "mi")
+      radius_m *= 1609.34;
+    else if (unit == "ft")
+      radius_m *= 0.3048;
+
+    auto it = gStorage.find(key);
+
+    // If key doesn't exist, return empty array
+    if (it == gStorage.end())
+      return "*0\r\n";
+
+    Entry &entry = it->second;
+    if (entry.type != ValueType::ZSET)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    vector<string> results;
+
+    const double EARTH_RADIUS = 6372797.560856;
+    const double PI = 3.14159265358979323846;
+
+    double lat1 = target_lat * PI / 180.0;
+    double lon1 = target_lon * PI / 180.0;
+
+    //Scan all members and check their distance
+    for (auto const &[member, score] : entry.zsetMemberMap)
+    {
+      // Decode the 52-bit Geohash integer back to approximate coordinates
+      Coordinates c = decode(static_cast<uint64_t>(score));
+
+      double lat2 = c.latitude * PI / 180.0;
+      double lon2 = c.longitude * PI / 180.0;
+
+      double dlat = lat2 - lat1;
+      double dlon = lon2 - lon1;
+
+      // Haversine Formula
+      double a = sin(dlat / 2.0) * sin(dlat / 2.0) +
+                 cos(lat1) * cos(lat2) * sin(dlon / 2.0) * sin(dlon / 2.0);
+      double c_val = 2.0 * asin(sqrt(a));
+      double distance = EARTH_RADIUS * c_val;
+
+      //If within radius, it's a match!
+      if (distance <= radius_m)
+      {
+        results.push_back(member);
+      }
+    }
+
+    // Build and return the RESP array of matched members
+    string response = "*" + to_string(results.size()) + "\r\n";
+    for (const string &member : results)
+    {
+      response += "$" + to_string(member.size()) + "\r\n" + member + "\r\n";
+    }
+
+    return response;
   }
 }
 

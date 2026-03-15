@@ -1966,7 +1966,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
     Entry &entry = it->second;
     int added = 0;
 
-    // 2. Loop through each (longitude, latitude, member) triplet
+    // Loop through each (longitude, latitude, member) triplet
     for (int i = 2; i < parsed.size(); i += 3)
     {
       double lon, lat;
@@ -2114,7 +2114,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
     double score1 = entry.zsetMemberMap[m1];
     double score2 = entry.zsetMemberMap[m2];
 
-    // 2. Decode the scores back into approximate coordinates
+    //  Decode the scores back into approximate coordinates
     Coordinates c1 = decode(static_cast<uint64_t>(score1));
     Coordinates c2 = decode(static_cast<uint64_t>(score2));
 

@@ -2249,10 +2249,33 @@ string handle_command(const vector<string> &parsed, int client_fd)
     string subcmd = parsed[1];
     transform(subcmd.begin(), subcmd.end(), subcmd.begin(), ::toupper);
 
+    // 1. WHOAMI
     if (subcmd == "WHOAMI")
     {
-      // For now, all connections are automatically the "default" user
       return "$7\r\ndefault\r\n";
+    }
+    // 2. GETUSER
+    else if (subcmd == "GETUSER")
+    {
+      if (parsed.size() < 3)
+        return "-ERR wrong number of arguments for 'acl|getuser' command\r\n";
+
+      string username = parsed[2];
+
+      // If the user exists (we only have "default" right now)
+      if (username == "default")
+      {
+        // Return a RESP array of 2 elements: ["flags", []]
+        // *2\r\n       (Array of 2 elements)
+        // $5\r\nflags\r\n (The word "flags")
+        // *0\r\n       (An empty array)
+        return "*2\r\n$5\r\nflags\r\n*0\r\n";
+      }
+      else
+      {
+        // If the user doesn't exist, Redis returns a Null Bulk String
+        return "$-1\r\n";
+      }
     }
 
     // Catch-all for other ACL subcommands we haven't built yet

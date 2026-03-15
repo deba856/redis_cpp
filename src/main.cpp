@@ -23,30 +23,8 @@
 // #include <openssl/bio.h>
 // #include <openssl/evp.h>
 // #include <openssl/buffer.h>
-
 using namespace std;
 
-// // base64 decoder for FULLRESYNC of RDB files
-// string base64_decode(const string &input)
-// {
-//   BIO *bio, *b64;
-//   int decodeLen = input.size();
-//   vector<char> buffer(decodeLen);
-
-//   bio = BIO_new_mem_buf(input.data(), input.size());
-//   b64 = BIO_new(BIO_f_base64());
-//   bio = BIO_push(b64, bio);
-
-//   BIO_set_flags(bio, BIO_FLAGS_BASE64_NO_NL);
-
-//   int len = BIO_read(bio, buffer.data(), buffer.size());
-//   BIO_free_all(bio);
-
-//   return string(buffer.data(), len);
-// }
-
-// string empty_rdb_base64 = "UkVESVMwMDA5+glyZWRpcy12ZXIDNy4yLjAA";
-// string empty_rdb = base64_decode(empty_rdb_base64);
 
 string empty_rdb =
     "\x52\x45\x44\x49\x53\x30\x30\x30\x39\xfa\x09\x72\x65\x64\x69\x73\x2d"
@@ -282,7 +260,7 @@ vector<string> resp_parser(char *arr)
 }
 
 // ================= GEOHASH CALCULATOR =================
-//it takes the longitude and latitude, cuts the world in half repeatedly, and records whether your point falls 
+// it takes the longitude and latitude, cuts the world in half repeatedly, and records whether your point falls
 // in the top/bottom or left/right half. It interleaves those binary choices into a massive 52-bit integer.
 uint64_t calculate_geohash(double lon, double lat)
 {
@@ -2030,6 +2008,58 @@ string handle_command(const vector<string> &parsed, int client_fd)
     // Return the number of newly added elements as a RESP integer
     return ":" + to_string(added) + "\r\n";
   }
+
+  // -------- GEOPOS --------
+  if (cmd == "GEOPOS")
+  {
+    if (parsed.size() < 3)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    int num_members = parsed.size() - 2;
+
+    // The response is always an array matching the number of requested members
+    string response = "*" + to_string(num_members) + "\r\n";
+
+    auto it = gStorage.find(key);
+
+    // If the key doesn't exist, return an array of Null Arrays
+    if (it == gStorage.end())
+    {
+      for (int i = 0; i < num_members; i++)
+      {
+        response += "*-1\r\n";
+      }
+      return response;
+    }
+
+    Entry &entry = it->second;
+
+    // Type safety check
+    if (entry.type != ValueType::ZSET)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    // Loop through each requested member
+    for (int i = 2; i < parsed.size(); i++)
+    {
+      string member = parsed[i];
+
+      // If member exists, return hardcoded ["0", "0"] for this stage
+      if (entry.zsetMemberMap.count(member))
+      {
+        response += "*2\r\n$1\r\n0\r\n$1\r\n0\r\n";
+      }
+      // If member is missing, return a Null Array
+      else
+      {
+        response += "*-1\r\n";
+      }
+    }
+    return response;
+  }
+
+  // Catch-all return for commands we haven't implemented!
+  return "-ERR unknown command\r\n";
 }
 
 // once you got the masterport  then replica connect to server (create socket then connect and respond to PING")

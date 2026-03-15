@@ -53,19 +53,6 @@ struct AclUser
 
 unordered_map<string, AclUser> gAclUsers;
 
-string compute_sha256(const string &input)
-{
-  unsigned char hash[SHA256_DIGEST_LENGTH];
-  SHA256((const unsigned char *)input.c_str(), input.size(), hash);
-
-  stringstream ss;
-  for (int i = 0; i < SHA256_DIGEST_LENGTH; i++)
-  {
-    ss << hex << setw(2) << setfill('0') << (int)hash[i];
-  }
-  return ss.str();
-}
-
 // ================= STORAGE =================
 enum class ValueType
 {
@@ -335,6 +322,20 @@ struct Coordinates
 
 uint64_t encode(double latitude, double longitude);
 Coordinates decode(uint64_t geo_code);
+
+//--------SHA-256---------
+string compute_sha256(const string &input)
+{
+  unsigned char hash[SHA256_DIGEST_LENGTH];
+  SHA256((const unsigned char *)input.c_str(), input.size(), hash);
+
+  stringstream ss;
+  for (int i = 0; i < SHA256_DIGEST_LENGTH; i++)
+  {
+    ss << hex << setw(2) << setfill('0') << (int)hash[i];
+  }
+  return ss.str();
+}
 
 // ================= COMMAND HANDLER =================
 
@@ -2281,12 +2282,12 @@ string handle_command(const vector<string> &parsed, int client_fd)
       gAclUsers["default"] = AclUser();
     }
 
-    // WHOAMI
+    // 1. WHOAMI
     if (subcmd == "WHOAMI")
     {
       return "$7\r\ndefault\r\n";
     }
-    //SETUSER
+    // 2. SETUSER
     else if (subcmd == "SETUSER")
     {
       if (parsed.size() < 3)
@@ -2307,7 +2308,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
       {
         string rule = parsed[i];
 
-        // If the rule starts with '>', it's a password addition
+        // If the rule starts with '>', it's a password addition!
         if (rule.size() > 0 && rule[0] == '>')
         {
           string raw_pass = rule.substr(1);
@@ -2320,7 +2321,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
 
       return "+OK\r\n";
     }
-    // GETUSER
+    // 3. GETUSER
     else if (subcmd == "GETUSER")
     {
       if (parsed.size() < 3)

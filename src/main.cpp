@@ -2110,7 +2110,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
       return "$-1\r\n";
     }
 
-    // 1. Get the scores (the 52-bit Geohash integers)
+    // Get the scores (the 52-bit Geohash integers)
     double score1 = entry.zsetMemberMap[m1];
     double score2 = entry.zsetMemberMap[m2];
 
@@ -2143,6 +2143,101 @@ string handle_command(const vector<string> &parsed, int client_fd)
     string dist_str = oss.str();
 
     return "$" + to_string(dist_str.size()) + "\r\n" + dist_str + "\r\n";
+  }
+
+  // -------- GEOSEARCH --------
+  if (cmd == "GEOSEARCH")
+  {
+    if (parsed.size() < 8)
+      return "-ERR wrong number of arguments\r\n";
+
+    string key = parsed[1];
+    double target_lon = 0, target_lat = 0;
+    double radius = 0;
+    string unit = "m";
+
+    // 1. Flexibly parse the arguments (FROMLONLAT and BYRADIUS could be in any order)
+    for (int i = 2; i < parsed.size(); i++)
+    {
+      string token = parsed[i];
+      transform(token.begin(), token.end(), token.begin(), ::toupper);
+
+      if (token == "FROMLONLAT" && i + 2 < parsed.size())
+      {
+        target_lon = stod(parsed[i + 1]);
+        target_lat = stod(parsed[i + 2]);
+        i += 2;
+      }
+      else if (token == "BYRADIUS" && i + 2 < parsed.size())
+      {
+        radius = stod(parsed[i + 1]);
+        string u = parsed[i + 2];
+        transform(u.begin(), u.end(), u.begin(), ::tolower);
+        unit = u;
+        i += 2;
+      }
+    }
+
+    //Convert the search radius to meters
+    double radius_m = radius;
+    if (unit == "km")
+      radius_m *= 1000.0;
+    else if (unit == "mi")
+      radius_m *= 1609.34;
+    else if (unit == "ft")
+      radius_m *= 0.3048;
+
+    auto it = gStorage.find(key);
+
+    // If key doesn't exist, return empty array
+    if (it == gStorage.end())
+      return "*0\r\n";
+
+    Entry &entry = it->second;
+    if (entry.type != ValueType::ZSET)
+      return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    vector<string> results;
+
+    const double EARTH_RADIUS = 6372797.560856;
+    const double PI = 3.14159265358979323846;
+
+    double lat1 = target_lat * PI / 180.0;
+    double lon1 = target_lon * PI / 180.0;
+
+    //Scan all members and check their distance
+    for (auto const &[member, score] : entry.zsetMemberMap)
+    {
+      // Decode the 52-bit Geohash integer back to approximate coordinates
+      Coordinates c = decode(static_cast<uint64_t>(score));
+
+      double lat2 = c.latitude * PI / 180.0;
+      double lon2 = c.longitude * PI / 180.0;
+
+      double dlat = lat2 - lat1;
+      double dlon = lon2 - lon1;
+
+      // Haversine Formula
+      double a = sin(dlat / 2.0) * sin(dlat / 2.0) +
+                 cos(lat1) * cos(lat2) * sin(dlon / 2.0) * sin(dlon / 2.0);
+      double c_val = 2.0 * asin(sqrt(a));
+      double distance = EARTH_RADIUS * c_val;
+
+      //If within radius, it's a match!
+      if (distance <= radius_m)
+      {
+        results.push_back(member);
+      }
+    }
+
+    // Build and return the RESP array of matched members
+    string response = "*" + to_string(results.size()) + "\r\n";
+    for (const string &member : results)
+    {
+      response += "$" + to_string(member.size()) + "\r\n" + member + "\r\n";
+    }
+
+    return response;
   }
 }
 

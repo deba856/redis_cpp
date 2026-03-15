@@ -2178,7 +2178,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
       }
     }
 
-    //Convert the search radius to meters
+    // Convert the search radius to meters
     double radius_m = radius;
     if (unit == "km")
       radius_m *= 1000.0;
@@ -2205,7 +2205,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
     double lat1 = target_lat * PI / 180.0;
     double lon1 = target_lon * PI / 180.0;
 
-    //Scan all members and check their distance
+    // Scan all members and check their distance
     for (auto const &[member, score] : entry.zsetMemberMap)
     {
       // Decode the 52-bit Geohash integer back to approximate coordinates
@@ -2223,7 +2223,7 @@ string handle_command(const vector<string> &parsed, int client_fd)
       double c_val = 2.0 * asin(sqrt(a));
       double distance = EARTH_RADIUS * c_val;
 
-      //If within radius, it's a match!
+      // If within radius, it's a match!
       if (distance <= radius_m)
       {
         results.push_back(member);
@@ -2238,6 +2238,26 @@ string handle_command(const vector<string> &parsed, int client_fd)
     }
 
     return response;
+  }
+
+  // -------- ACL --------
+  if (cmd == "ACL")
+  {
+    if (parsed.size() < 2)
+      return "-ERR wrong number of arguments for 'acl' command\r\n";
+
+    string subcmd = parsed[1];
+    transform(subcmd.begin(), subcmd.end(), subcmd.begin(), ::toupper);
+
+    if (subcmd == "WHOAMI")
+    {
+      // For now, all connections are automatically the "default" user
+      return "$7\r\ndefault\r\n";
+    }
+
+    // Catch-all for other ACL subcommands we haven't built yet
+    string original_subcmd = parsed[1];
+    return "-ERR Unknown subcommand or wrong number of arguments for 'ACL " + original_subcmd + "'\r\n";
   }
 }
 

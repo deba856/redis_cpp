@@ -2444,6 +2444,8 @@ string handle_command(const vector<string> &parsed, int client_fd)
       return "-WRONGPASS invalid username-password pair or user is disabled.\r\n";
     }
   }
+
+  return "-ERR unknown command '" + cmd + "'\r\n";
 }
 
 // once you got the masterport  then replica connect to server (create socket then connect and respond to PING")
